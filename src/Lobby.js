@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { supabase } from "./supabase";
 import { esperaReintento } from "./reintentos";
+import { suscribirCanal } from "./canalesRealtime";
 import { crearTorneo as crearTorneoApi, unirseATorneo as unirseATorneoApi } from "./torneosApi";
 import { tienePartidaActiva } from "./partidasApi";
 import { AVATARES_MASC, AVATARES_FEM, avatarSrc } from "./avatares";
@@ -396,13 +397,14 @@ export default function Lobby({ user, perfil, onPerfilActualizado, onJugarIA, on
       if (dc?.valor != null) setMarketingCantidad(Number(dc.valor) || 5);
     }
     cargarMarketing();
-    const canal = supabase.channel("marketing-config-lobby")
-      .on("postgres_changes", { event: "*", schema: "public", table: "configuracion" }, ({ new: row }) => {
+    return suscribirCanal(
+      "marketing-config-lobby",
+      (canal) => canal.on("postgres_changes", { event: "*", schema: "public", table: "configuracion" }, ({ new: row }) => {
         if (row?.clave === "marketing_activo")  setMarketingActivo(row.valor === "true");
         if (row?.clave === "marketing_cantidad") setMarketingCantidad(Number(row.valor) || 5);
-      })
-      .subscribe();
-    return () => supabase.removeChannel(canal);
+      }),
+      cargarMarketing
+    );
   }, []);
   const [uniendose, setUniendose] = useState(null);
   const [cancelandoTorneo, setCancelandoTorneo] = useState(null);

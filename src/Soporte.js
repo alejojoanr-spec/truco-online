@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { supabase } from "./supabase";
+import { suscribirCanal } from "./canalesRealtime";
 
 const ESTADO_COLOR = { abierto: "#fbbf24", en_curso: "#60a5fa", resuelto: "#4ade80" };
 const ESTADO_LABEL = { abierto: "Abierto", en_curso: "En curso", resuelto: "Resuelto" };
@@ -60,13 +61,25 @@ export default function BotonSoporte({ perfil }) {
   const casoId = caso?.id ?? null;
   useEffect(() => {
     if (!casoId) return;
-    const canal = supabase.channel(`soporte-user-${casoId}`)
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "mensajes_soporte" }, payload => {
+    let vivo = true;
+    // Tras una caída del canal se relee la conversación (Realtime no reproduce lo perdido)
+    async function releerMensajes() {
+      const { data } = await supabase
+        .from("mensajes_soporte")
+        .select("*")
+        .eq("caso_id", casoId)
+        .order("created_at", { ascending: true });
+      if (vivo && data) setMensajes(data);
+    }
+    const cancelar = suscribirCanal(
+      `soporte-user-${casoId}`,
+      (canal) => canal.on("postgres_changes", { event: "INSERT", schema: "public", table: "mensajes_soporte" }, payload => {
         if (payload.new.caso_id !== casoId) return;
         setMensajes(prev => prev.find(m => m.id === payload.new.id) ? prev : [...prev, payload.new]);
-      })
-      .subscribe();
-    return () => supabase.removeChannel(canal);
+      }),
+      releerMensajes
+    );
+    return () => { vivo = false; cancelar(); };
   }, [casoId]);
 
   async function cargarCaso() {

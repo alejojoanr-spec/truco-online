@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { supabase } from "./supabase";
 import { esperaReintento } from "./reintentos";
+import { suscribirCanal } from "./canalesRealtime";
 import { avatarSrc } from "./avatares";
 import { estadoNotificaciones, activarNotificaciones as activarNotificacionesPush } from "./notificaciones";
 import {
@@ -1635,14 +1636,25 @@ function TabSoporte({ ejecutadoPor, usuarioId }) {
 
   useEffect(() => {
     if (!casoActivo) return;
-    const canal = supabase.channel(`soporte-admin-${casoActivo.id}`)
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "mensajes_soporte" },
+    let vivo = true;
+    // Tras una caída del canal se relee la conversación (Realtime no reproduce lo perdido)
+    async function releerMensajes() {
+      const { data } = await supabase
+        .from("mensajes_soporte")
+        .select("*").eq("caso_id", casoActivo.id)
+        .order("created_at", { ascending: true });
+      if (vivo && data) setMensajes(data);
+    }
+    const cancelar = suscribirCanal(
+      `soporte-admin-${casoActivo.id}`,
+      (canal) => canal.on("postgres_changes", { event: "INSERT", schema: "public", table: "mensajes_soporte" },
         (payload) => {
           if (payload.new.caso_id !== casoActivo.id) return;
           setMensajes(prev => prev.find(m => m.id === payload.new.id) ? prev : [...prev, payload.new]);
-        })
-      .subscribe();
-    return () => supabase.removeChannel(canal);
+        }),
+      releerMensajes
+    );
+    return () => { vivo = false; cancelar(); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [casoActivo?.id]);
 
@@ -2234,19 +2246,24 @@ function ChatEquipo({ ejecutadoPor }) {
   // Canal de broadcast para enviar/recibir señales de badge en tiempo real
   useEffect(() => {
     const hoy = localHoy();
-    const ch = supabase.channel("chat-equipo-admin-notif")
-      .on("broadcast", { event: "nuevo_mensaje" }, (payload) => {
-        // Mostrar mensaje de otro usuario sin necesitar postgres_changes
-        const msg = payload.payload?.msg;
-        if (msg && vistaChat === "hoy") {
-          const d = new Date(msg.created_at);
-          const diaMsg = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-          if (diaMsg === hoy) setMensajes(prev => prev.some(m => m.id === msg.id) ? prev : [...prev, msg]);
-        }
-      })
-      .subscribe();
-    broadcastCh.current = ch;
-    return () => { supabase.removeChannel(ch); broadcastCh.current = null; };
+    const cancelar = suscribirCanal(
+      "chat-equipo-admin-notif",
+      (canal) => {
+        const ch = canal.on("broadcast", { event: "nuevo_mensaje" }, (payload) => {
+          // Mostrar mensaje de otro usuario sin necesitar postgres_changes
+          const msg = payload.payload?.msg;
+          if (msg && vistaChat === "hoy") {
+            const d = new Date(msg.created_at);
+            const diaMsg = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+            if (diaMsg === hoy) setMensajes(prev => prev.some(m => m.id === msg.id) ? prev : [...prev, msg]);
+          }
+        });
+        broadcastCh.current = ch; // se actualiza en cada reconexión: es el canal por el que se envían las señales
+        return ch;
+      },
+      () => { if (vistaChat === "hoy") cargarHoy(); }
+    );
+    return () => { cancelar(); broadcastCh.current = null; };
   }, [vistaChat]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { cargarHoy(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2254,15 +2271,16 @@ function ChatEquipo({ ejecutadoPor }) {
   useEffect(() => {
     if (vistaChat !== "hoy") return;
     const hoy = localHoy();
-    const canal = supabase.channel("chat-equipo-live")
-      .on("postgres_changes", { event:"INSERT", schema:"public", table:"chat_equipo" }, (payload) => {
+    return suscribirCanal(
+      "chat-equipo-live",
+      (canal) => canal.on("postgres_changes", { event:"INSERT", schema:"public", table:"chat_equipo" }, (payload) => {
         const msg = payload.new;
         const d = new Date(msg.created_at);
         const diaMsg = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
         if (diaMsg === hoy) setMensajes(prev => prev.some(m => m.id === msg.id) ? prev : [...prev, msg]);
-      })
-      .subscribe();
-    return () => supabase.removeChannel(canal);
+      }),
+      cargarHoy
+    );
   }, [vistaChat]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -2968,10 +2986,11 @@ export default function Admin({ onVolver, rol = 'admin', ejecutadoPor = '', usua
       setTicketsBadge(count || 0);
     }
     cargarBadge();
-    const canal = supabase.channel("tickets-badge-admin")
-      .on("postgres_changes", { event: "*", schema: "public", table: "tickets_internos" }, cargarBadge)
-      .subscribe();
-    return () => supabase.removeChannel(canal);
+    return suscribirCanal(
+      "tickets-badge-admin",
+      (canal) => canal.on("postgres_changes", { event: "*", schema: "public", table: "tickets_internos" }, cargarBadge),
+      cargarBadge
+    );
   }, []);
 
   useEffect(() => {
@@ -2983,12 +3002,12 @@ export default function Admin({ onVolver, rol = 'admin', ejecutadoPor = '', usua
       setSoporteBadge(count || 0);
     }
     if (tab !== "soporte") cargarSoporteBadge();
-    const canal = supabase.channel("soporte-badge-admin")
-      .on("postgres_changes", { event: "*", schema: "public", table: "casos_soporte" }, () => {
-        if (tab !== "soporte") cargarSoporteBadge();
-      })
-      .subscribe();
-    return () => supabase.removeChannel(canal);
+    const refrescarBadge = () => { if (tab !== "soporte") cargarSoporteBadge(); };
+    return suscribirCanal(
+      "soporte-badge-admin",
+      (canal) => canal.on("postgres_changes", { event: "*", schema: "public", table: "casos_soporte" }, refrescarBadge),
+      refrescarBadge
+    );
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -3006,12 +3025,13 @@ export default function Admin({ onVolver, rol = 'admin', ejecutadoPor = '', usua
     }
     cargarChatBadge();
     // Broadcast (no requiere configuración de publicación en Supabase)
-    const canal = supabase.channel("chat-equipo-admin-notif")
-      .on("broadcast", { event: "nuevo_mensaje" }, (payload) => {
+    return suscribirCanal(
+      "chat-equipo-admin-notif",
+      (canal) => canal.on("broadcast", { event: "nuevo_mensaje" }, (payload) => {
         if (payload.payload?.autor !== ejecutadoPor) setChatBadge(prev => prev + 1);
-      })
-      .subscribe();
-    return () => supabase.removeChannel(canal);
+      }),
+      cargarChatBadge
+    );
   }, [ejecutadoPor]);
 
   function marcarChatLeido() {
