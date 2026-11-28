@@ -475,9 +475,8 @@ export default function Lobby({ user, perfil, onPerfilActualizado, onJugarIA, on
       // otro reintento ni termine removiendo el canal nuevo recién creado.
       let vigente = true;
       const canal = supabase.channel("truco-lobby")
-        .on("postgres_changes", { event: "*", schema: "public", table: "partidas" }, disparar)
         .on("postgres_changes", { event: "*", schema: "public", table: "torneos" }, dispararTorneos)
-        // Broadcast como fallback para INSERT/DELETE (postgres_changes requiere ALTER PUBLICATION)
+        // Las salas (partidas) avisan por broadcast desde un trigger del servidor cuando se crean, se borran o cambian de estado
         .on("broadcast", { event: "sala_actualizada" }, disparar)
         .subscribe((status) => {
           if (!vigente || !montado) return;
@@ -512,10 +511,16 @@ export default function Lobby({ user, perfil, onPerfilActualizado, onJugarIA, on
       if (salaAbiertaRef.current) disparar();
     }, 5000);
 
+    // Refresco periódico de la lista (la barra de progreso de las partidas en juego ya no llega por eventos)
+    const refrescoLista = setInterval(() => {
+      if (!document.hidden) disparar();
+    }, 20000);
+
     return () => {
       montado = false;
       if (reconexionLobbyTimerRef.current) clearTimeout(reconexionLobbyTimerRef.current);
       clearInterval(pollingSalaPropia);
+      clearInterval(refrescoLista);
       frenoCargar.cancelar();
       frenoTorneos.cancelar();
       document.removeEventListener("visibilitychange", onVisible);
