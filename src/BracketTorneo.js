@@ -44,6 +44,34 @@ function tituloRonda(indice, total) {
   return `Ronda ${indice + 1}`;
 }
 
+// Una fila (un jugador) de la tarjeta de un duelo. Está a nivel de módulo para que React no la remonte en cada render del cuadro.
+function FilaJugador({ id, duelo, arriba, nombre, avatar, esYo }) {
+  const hayGanador = !!duelo.ganador;
+  const esGanador = hayGanador && id && id === duelo.ganador;
+  const atenuado = hayGanador && !esGanador;
+  const color = esGanador ? "#fbbf24" : id ? "#e2f5e9" : "#6b7280";
+  return (
+    <div style={{
+      flex: 1, display: "flex", alignItems: "center", gap: 6, padding: "0 8px", minWidth: 0,
+      borderTop: arriba ? "none" : "1px solid rgba(45,106,79,0.4)",
+      opacity: atenuado ? 0.45 : 1,
+    }}>
+      {id ? (
+        <img src={avatarSrc(avatar)} alt="" style={{ width: 24, height: 24, borderRadius: "50%", objectFit: "cover", flexShrink: 0 }} />
+      ) : (
+        <div style={{ width: 24, height: 24, borderRadius: "50%", background: "rgba(255,255,255,0.06)", border: "1px dashed #374151", flexShrink: 0, boxSizing: "border-box" }} />
+      )}
+      <div style={{
+        fontSize: 12, color, fontWeight: esGanador ? 900 : 400, fontStyle: id ? "normal" : "italic",
+        overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0,
+      }}>
+        {id ? `${nombre}${esYo ? " (vos)" : ""}` : "Por definir"}
+      </div>
+      {esGanador && <span style={{ fontSize: 11, marginLeft: "auto", flexShrink: 0 }}>🏆</span>}
+    </div>
+  );
+}
+
 export default function BracketTorneo({ bracket, jugadores = [], perfiles = {}, userId }) {
   const rondas = normalizarBracket(bracket);
   if (!rondas) return null;
@@ -74,33 +102,6 @@ export default function BracketTorneo({ bracket, jugadores = [], perfiles = {}, 
       conectores.push(<path key={`${i}-${j}`} d={`M ${x1} ${y1} H ${xm} V ${y2} H ${x2}`} fill="none" stroke="#2d6a4f" strokeWidth="1.5" />);
     });
   });
-
-  function Fila({ id, duelo, arriba }) {
-    const hayGanador = !!duelo.ganador;
-    const esGanador = hayGanador && id && id === duelo.ganador;
-    const atenuado = hayGanador && !esGanador;
-    const color = esGanador ? "#fbbf24" : id ? "#e2f5e9" : "#6b7280";
-    return (
-      <div style={{
-        flex: 1, display: "flex", alignItems: "center", gap: 6, padding: "0 8px", minWidth: 0,
-        borderTop: arriba ? "none" : "1px solid rgba(45,106,79,0.4)",
-        opacity: atenuado ? 0.45 : 1,
-      }}>
-        {id ? (
-          <img src={avatarSrc(perfiles[id]?.avatar)} alt="" style={{ width: 24, height: 24, borderRadius: "50%", objectFit: "cover", flexShrink: 0 }} />
-        ) : (
-          <div style={{ width: 24, height: 24, borderRadius: "50%", background: "rgba(255,255,255,0.06)", border: "1px dashed #374151", flexShrink: 0, boxSizing: "border-box" }} />
-        )}
-        <div style={{
-          fontSize: 12, color, fontWeight: esGanador ? 900 : 400, fontStyle: id ? "normal" : "italic",
-          overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0,
-        }}>
-          {id ? `${nombreDe(id)}${id === userId ? " (vos)" : ""}` : "Por definir"}
-        </div>
-        {esGanador && <span style={{ fontSize: 11, marginLeft: "auto", flexShrink: 0 }}>🏆</span>}
-      </div>
-    );
-  }
 
   return (
     <div style={{ background: "rgba(0,0,0,0.4)", border: "1px solid #2d6a4f", borderRadius: 12, padding: 16, marginBottom: 16 }}>
@@ -145,8 +146,10 @@ export default function BracketTorneo({ bracket, jugadores = [], perfiles = {}, 
                     En juego
                   </div>
                 )}
-                <Fila id={duelo.jugador1} duelo={duelo} arriba />
-                <Fila id={duelo.jugador2} duelo={duelo} />
+                <FilaJugador id={duelo.jugador1} duelo={duelo} arriba
+                  nombre={duelo.jugador1 ? nombreDe(duelo.jugador1) : ""} avatar={perfiles[duelo.jugador1]?.avatar} esYo={duelo.jugador1 === userId} />
+                <FilaJugador id={duelo.jugador2} duelo={duelo}
+                  nombre={duelo.jugador2 ? nombreDe(duelo.jugador2) : ""} avatar={perfiles[duelo.jugador2]?.avatar} esYo={duelo.jugador2 === userId} />
               </div>
             );
           }))}
