@@ -840,6 +840,11 @@ function TabPartidas() {
     // Indicador solo si la partida terminó, tenía apuesta y el premio ya se pagó
     const mostrarIndicador = !p.eliminada && esFinalizada(p) && (parseFloat(p.apuesta) || 0) > 0 && hayPremio;
     const cuadra = Math.abs(apuestas - (premio + comision)) < 0.01;
+    // Terminó con apuesta, hay movimientos atados al código pero ninguno de premio (ya cargaron los movimientos)
+    const sinPremio = !p.eliminada && movs !== null && !cargandoMovs && esFinalizada(p) && (parseFloat(p.apuesta) || 0) > 0 && lista.length > 0 && !hayPremio;
+    // Aviso rojo solo si tampoco hay comisión atada y el premio no figura pagado; nota gris si figura pagado; si no, nada
+    const premioNoPagado = sinPremio && comision === 0 && p.premio_pagado_en == null;
+    const premioSinMovimiento = sinPremio && p.premio_pagado_en != null;
     return (
       <div style={{ ...CARD, marginBottom:12 }}>
         <div style={{ fontSize:11, color:"#4ade80", letterSpacing:2, textTransform:"uppercase", marginBottom:10 }}>Movimientos de plata</div>
@@ -893,6 +898,19 @@ function TabPartidas() {
               </div>
             )}
           </>
+        )}
+        {premioNoPagado && (
+          <div style={{
+            marginTop:10, padding:"8px 12px", borderRadius:8, fontSize:12, fontWeight:700, textAlign:"center",
+            color:"#f87171", background:"rgba(248,113,113,0.08)", border:"1px solid rgba(248,113,113,0.3)",
+          }}>
+            ⚠️ Terminó con apuesta pero el premio no se pagó
+          </div>
+        )}
+        {premioSinMovimiento && (
+          <div style={{ marginTop:10, fontSize:11, color:"#6b7280", textAlign:"center" }}>
+            El premio figura pagado pero no se encontró el movimiento (puede ser de antes de la marca de códigos)
+          </div>
         )}
       </div>
     );
@@ -1708,7 +1726,7 @@ function TabFinanzas({ rol = 'admin' }) {
                     Supera el tope de $50.000: lo resuelve un administrador
                   </div>
                 )}
-                {t.estado === "pendiente" && !(esAsesor && parseFloat(t.monto) > TOPE_ASESOR) && (
+                {t.estado === "pendiente" && t.tipo === "retiro" && !(esAsesor && parseFloat(t.monto) > TOPE_ASESOR) && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 5, flexShrink: 0 }}>
                     <button onClick={() => cambiarEstado(t.id, "aprobado")} disabled={procesando === t.id} style={BTN_SM("#4ade80")}>
                       {procesando === t.id ? "..." : "Aprobar"}
