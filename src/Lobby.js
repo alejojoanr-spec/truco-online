@@ -423,6 +423,7 @@ export default function Lobby({ user, perfil, onPerfilActualizado, onJugarIA, on
   // Sala creada por este usuario en esta sesión
   const [miCodigoSala, setMiCodigoSala] = useState(null);
   const [eliminandoSala, setEliminandoSala] = useState(false);
+  const [confirmarSalida, setConfirmarSalida] = useState(null); // null o { accion }: salida del Lobby pendiente de confirmar
   const navegandoRef = useRef(false);
   const canalRef = useRef(null);
   const salaAbiertaRef = useRef(null);
@@ -782,6 +783,18 @@ export default function Lobby({ user, perfil, onPerfilActualizado, onJugarIA, on
   const jugandoTotal = mezclarLobby([...jugando, ...simuladasVisibles]);
   const lista = [...disponibles, ...jugandoTotal];
 
+  // Salida del Lobby iniciada por el usuario: si tiene una sala propia esperando rival, pide confirmación antes.
+  // La cancelación y el reembolso los sigue haciendo el cleanup de desmontaje (no se duplican acá).
+  function intentarSalir(accion) {
+    if (mySala) setConfirmarSalida({ accion });
+    else accion();
+  }
+
+  // Si la sala se llena o se cancela con el cartel abierto, se cierra solo
+  useEffect(() => {
+    if (confirmarSalida && !mySala) setConfirmarSalida(null);
+  }, [confirmarSalida, mySala]);
+
   if (pantalla === "crear") {
     const pot = apuestaCrear * 2;
     const rakeAmount = apuestaCrear > 0 ? Math.round(pot * rakePct / 100 * 100) / 100 : 0;
@@ -936,7 +949,7 @@ export default function Lobby({ user, perfil, onPerfilActualizado, onJugarIA, on
     <div style={wrapperStyle}>
 
       <div style={headerStyle}>
-        <button onClick={onVolver} style={btnVolverStyle}>
+        <button onClick={() => intentarSalir(onVolver)} style={btnVolverStyle}>
           <IconVolver />
           Volver
         </button>
@@ -997,7 +1010,7 @@ export default function Lobby({ user, perfil, onPerfilActualizado, onJugarIA, on
 
         {lista.map(s =>
           s.estado === "esperando"
-            ? <CardEsperando key={s.id} sala={s} onUnirse={unirse} uniendose={uniendose} perfil={perfil} />
+            ? <CardEsperando key={s.id} sala={s} onUnirse={(cod) => intentarSalir(() => unirse(cod))} uniendose={uniendose} perfil={perfil} />
             : <CardJugando key={s.id} sala={s} />
         )}
 
@@ -1028,6 +1041,33 @@ export default function Lobby({ user, perfil, onPerfilActualizado, onJugarIA, on
         )}
 
       </div>
+
+      {confirmarSalida && mySala && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.88)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 300, padding: 16 }}>
+          <div style={{ background: "radial-gradient(ellipse at top,#0f2d1a 0%,#050f08 100%)", border: "1px solid rgba(251,191,36,0.45)", borderRadius: 20, padding: "28px 24px", maxWidth: 320, width: "100%", textAlign: "center", fontFamily: "'Lato',sans-serif" }}>
+            <div style={{ fontSize: 44, marginBottom: 10 }}>🚪</div>
+            <div style={{ fontSize: 15, color: "rgba(255,255,255,0.85)", marginBottom: 20, lineHeight: 1.4 }}>
+              {(mySala.apuesta || 0) > 0
+                ? `Tenés una sala abierta de ${formatPesos(mySala.apuesta)}. Si salís del Lobby, se cancela y se te devuelve la plata.`
+                : "Si salís del Lobby, tu sala se cancela."}
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <button
+                onClick={() => setConfirmarSalida(null)}
+                style={{ padding: "13px", borderRadius: 10, cursor: "pointer", background: "linear-gradient(135deg,#1a472a,#2d6a4f)", border: "1px solid #4ade80", color: "#4ade80", fontFamily: "'Lato',sans-serif", fontSize: 15, fontWeight: 700 }}
+              >
+                Quedarme
+              </button>
+              <button
+                onClick={() => { const { accion } = confirmarSalida; setConfirmarSalida(null); accion(); }}
+                style={{ padding: "13px", borderRadius: 10, cursor: "pointer", background: "rgba(248,113,113,0.08)", border: "1px solid #f87171", color: "#f87171", fontFamily: "'Lato',sans-serif", fontSize: 15, fontWeight: 700 }}
+              >
+                Salir y cancelar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
