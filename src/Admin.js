@@ -3,6 +3,7 @@ import { supabase } from "./supabase";
 import { esperaReintento } from "./reintentos";
 import { suscribirCanal } from "./canalesRealtime";
 import { avatarSrc } from "./avatares";
+import { formatearEntradaJugadaLog } from "./derivarEventosPartida";
 import { estadoNotificaciones, activarNotificaciones as activarNotificacionesPush } from "./notificaciones";
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer,
@@ -99,6 +100,18 @@ function formatARS(n) {
   const [entero, decimal] = num.toFixed(2).split('.');
   return '$' + entero.replace(/\B(?=(\d{3})+(?!\d))/g, '.') + ',' + decimal;
 }
+
+// Tag chico con el código de la partida a la que pertenece un movimiento de plata
+function TagPartida({ codigo }) {
+  if (!codigo) return null;
+  return (
+    <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 4, border: "1px solid rgba(96,165,250,0.4)", color: "#60a5fa", background: "rgba(0,0,0,0.3)", marginLeft: 6, whiteSpace: "nowrap" }}>
+      partida {codigo}
+    </span>
+  );
+}
+
+const TIPO_LABEL_PARTIDA = { apuesta: "Apuesta", premio: "Premio", rake: "Comisión", reembolso: "Reembolso" };
 
 /* ══════════════════════════════════════════
    TAB 1 — USUARIOS
@@ -424,6 +437,7 @@ function TabUsuarios({ rol, ejecutadoPor, usuarioId }) {
                         {m.nota && (
                           <div style={{ fontSize: 11, color: "#6b7280", marginTop: 3, fontStyle: "italic" }}>"{m.nota}"</div>
                         )}
+                        {m.partida_codigo && <div style={{ marginTop: 3 }}><TagPartida codigo={m.partida_codigo} /></div>}
                         {m.tipo === 'ajuste' && m.ejecutado_por && (
                           <div style={{ fontSize: 11, color: "#a78bfa", marginTop: 3 }}>Por: {m.ejecutado_por}</div>
                         )}
@@ -607,6 +621,38 @@ function TabPartidas() {
   const [queryError, setQueryError] = useState(null);
   const [filtroEstado, setFiltroEstado] = useState("todas");
   const [partidaSel, setPartidaSel] = useState(null);
+  const [codigoBusqueda, setCodigoBusqueda] = useState("");
+  const [buscando, setBuscando] = useState(false);
+  const [msgBusqueda, setMsgBusqueda] = useState("");
+  const [movs, setMovs] = useState(null);            // movimientos de plata de la partida abierta (null = sin cargar)
+  const [cargandoMovs, setCargandoMovs] = useState(false);
+  const [revanchaHija, setRevanchaHija] = useState(null); // código de la partida que tuvo esta como origen de revancha
+  const [jugadasAbiertas, setJugadasAbiertas] = useState(false);
+
+  // Al abrir el detalle: movimientos de plata de la partida y su eventual revancha
+  useEffect(() => {
+    const cod = partidaSel?.codigo;
+    setJugadasAbiertas(false);
+    setMsgBusqueda("");
+    setMovs(null);
+    setRevanchaHija(null);
+    if (!cod) return;
+    let vivo = true;
+    setCargandoMovs(true);
+    (async () => {
+      const [{ data: txs }, { data: hija }] = await Promise.all([
+        supabase.from("transacciones").select("*").eq("partida_codigo", cod).order("created_at", { ascending: true }),
+        partidaSel.eliminada
+          ? Promise.resolve({ data: null })
+          : supabase.from("partidas").select("codigo").eq("revancha_de", cod).limit(1),
+      ]);
+      if (!vivo) return;
+      setMovs(txs || []);
+      setRevanchaHija(hija?.[0]?.codigo || null);
+      setCargandoMovs(false);
+    })();
+    return () => { vivo = false; };
+  }, [partidaSel?.codigo]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Filtro de período ──────────────────────────────────────────
   const ahoraLocal = new Date();
@@ -698,7 +744,7 @@ function TabPartidas() {
     const [{ data: p, error: errP }, { data: perfiles }, { data: rakeTxs }] = await Promise.all([
       q.limit(500),
       supabase.from("perfiles").select("usuario_id,nombre,avatar,partidas_jugadas,partidas_ganadas,is_banned"),
-      supabase.from("transacciones").select("monto,nota").eq("tipo", "rake"),
+      supabase.from("transacciones").select("monto,nota,partida_codigo").eq("tipo", "rake"),
     ]);
     if (errP) {
       console.error("[Admin] partidas error:", errP.message, errP.code);
@@ -708,6 +754,11 @@ function TabPartidas() {
 
     const rm = {};
     (rakeTxs || []).forEach(t => {
+      // Preferimos la columna partida_codigo; si es null (movimientos viejos) se cae a la nota "Comisión partida XXXXXX"
+      if (t.partida_codigo) {
+        rm[t.partida_codigo] = (rm[t.partida_codigo] || 0) + parseFloat(t.monto);
+        return;
+      }
       const nota = t.nota || "";
       const prefix = "Comisión partida ";
       if (nota.startsWith(prefix)) {
@@ -757,7 +808,154 @@ function TabPartidas() {
   const BACK_BTN = { display:"flex", alignItems:"center", gap:6, background:"none", border:"none", color:"#4ade80", cursor:"pointer", fontSize:13, fontFamily:"'Lato',sans-serif", marginBottom:16, padding:0 };
   const BACK_ICON = <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M19 12H5M12 5l-7 7 7 7"/></svg>;
 
+  // Busca una partida por código (sin depender del período ni del límite de 500). Si ya no existe pero quedaron
+  // movimientos de plata con ese partida_codigo, abre una versión reducida del detalle.
+  async function buscarPartidaPorCodigo(codigoRaw) {
+    const cod = String(codigoRaw || "").toUpperCase().replace(/\s/g, "");
+    if (!cod || buscando) return;
+    setBuscando(true);
+    setMsgBusqueda("");
+    const { data: p, error: errP } = await supabase.from("partidas").select("*").eq("codigo", cod).maybeSingle();
+    if (errP) { setMsgBusqueda(`Error al buscar: ${errP.message}`); setBuscando(false); return; }
+    if (p) { setPartidaSel(p); setBuscando(false); return; }
+    const { data: txs } = await supabase.from("transacciones").select("id").eq("partida_codigo", cod).limit(1);
+    if (txs && txs.length > 0) setPartidaSel({ codigo: cod, eliminada: true });
+    else setMsgBusqueda("No se encontró ninguna partida con ese código");
+    setBuscando(false);
+  }
+
+  const BTN_CODIGO = { background:"none", border:"none", padding:0, cursor:"pointer", color:"#60a5fa", fontWeight:700, fontFamily:"inherit", fontSize:"inherit", textDecoration:"underline" };
+
+  // Sección "MOVIMIENTOS DE PLATA" del detalle (p puede ser la versión reducida de una partida que ya no existe)
+  function renderMovimientos(p) {
+    const lista = movs || [];
+    const nombreDe = (uid) => {
+      if (uid && uid === p.jugador1_id) return p.jugador1_nombre || "Jugador 1";
+      if (uid && uid === p.jugador2_id) return p.jugador2_nombre || "Jugador 2";
+      return uid ? String(uid).slice(0, 8) : "—";
+    };
+    const suma = (tipo) => lista.filter(m => m.tipo === tipo).reduce((s, m) => s + Math.abs(parseFloat(m.monto) || 0), 0);
+    const apuestas = suma("apuesta"), premio = suma("premio"), comision = suma("rake"), reembolsos = suma("reembolso");
+    const hayPremio = lista.some(m => m.tipo === "premio");
+    // Indicador solo si la partida terminó, tenía apuesta y el premio ya se pagó
+    const mostrarIndicador = !p.eliminada && esFinalizada(p) && (parseFloat(p.apuesta) || 0) > 0 && hayPremio;
+    const cuadra = Math.abs(apuestas - (premio + comision)) < 0.01;
+    return (
+      <div style={{ ...CARD, marginBottom:12 }}>
+        <div style={{ fontSize:11, color:"#4ade80", letterSpacing:2, textTransform:"uppercase", marginBottom:10 }}>Movimientos de plata</div>
+        {cargandoMovs || movs === null ? (
+          <div style={{ textAlign:"center", color:"#4ade80", padding:12, fontSize:12 }}>Cargando...</div>
+        ) : lista.length === 0 ? (
+          <div style={{ textAlign:"center", color:"#6b7280", padding:12, fontSize:12 }}>Sin movimientos de plata</div>
+        ) : (
+          <>
+            {lista.map(m => {
+              const abs = Math.abs(parseFloat(m.monto) || 0);
+              const esApuesta = m.tipo === "apuesta";
+              const esRake = m.tipo === "rake";
+              const color = esApuesta ? "#f87171" : esRake ? "#6b7280" : "#4ade80";
+              const montoTxt = esApuesta ? `−${formatARS(abs)}` : esRake ? formatARS(abs) : `+${formatARS(abs)}`;
+              const hora = m.created_at ? new Date(m.created_at).toLocaleTimeString("es-AR", { hour:"2-digit", minute:"2-digit", second:"2-digit" }) : "—";
+              return (
+                <div key={m.id} style={{ padding:"8px 0", borderBottom:"1px solid rgba(45,106,79,0.25)" }}>
+                  <div style={{ display:"flex", justifyContent:"space-between", alignItems:"baseline", gap:8 }}>
+                    <div style={{ fontSize:12, color:"#e2f5e9", minWidth:0 }}>
+                      <span style={{ color:"#6b7280", marginRight:6 }}>{hora}</span>
+                      <strong style={{ color:"#fbbf24" }}>{nombreDe(m.usuario_id)}</strong>
+                      <span style={{ marginLeft:6, fontSize:10, padding:"1px 6px", borderRadius:4, border:"1px solid #374151", color:"#9ca3af" }}>
+                        {TIPO_LABEL_PARTIDA[m.tipo] || m.tipo}
+                      </span>
+                    </div>
+                    <div style={{ fontSize:13, fontWeight:900, color, flexShrink:0 }}>{montoTxt}</div>
+                  </div>
+                  {(m.saldo_anterior != null && m.saldo_nuevo != null) && (
+                    <div style={{ fontSize:11, color:"#6b7280", marginTop:2 }}>Saldo: {formatARS(m.saldo_anterior)} → {formatARS(m.saldo_nuevo)}</div>
+                  )}
+                  {m.ejecutado_por && <div style={{ fontSize:11, color:"#a78bfa", marginTop:1 }}>Por: {m.ejecutado_por}</div>}
+                  {m.nota && <div style={{ fontSize:11, color:"#6b7280", marginTop:1, fontStyle:"italic" }}>"{m.nota}"</div>}
+                </div>
+              );
+            })}
+            <div style={{ marginTop:10, display:"grid", gridTemplateColumns:"1fr 1fr", gap:6, fontSize:12 }}>
+              <div style={{ color:"#9ca3af" }}>Apuestas: <strong style={{ color:"#f87171" }}>{formatARS(apuestas)}</strong></div>
+              <div style={{ color:"#9ca3af" }}>Premio: <strong style={{ color:"#4ade80" }}>{formatARS(premio)}</strong></div>
+              <div style={{ color:"#9ca3af" }}>Comisión: <strong style={{ color:"#9ca3af" }}>{formatARS(comision)}</strong></div>
+              {reembolsos > 0 && <div style={{ color:"#9ca3af" }}>Reembolsos: <strong style={{ color:"#4ade80" }}>{formatARS(reembolsos)}</strong></div>}
+            </div>
+            {mostrarIndicador && (
+              <div style={{
+                marginTop:10, padding:"8px 12px", borderRadius:8, fontSize:12, fontWeight:700, textAlign:"center",
+                color: cuadra ? "#4ade80" : "#f87171",
+                background: cuadra ? "rgba(74,222,128,0.08)" : "rgba(248,113,113,0.08)",
+                border: `1px solid ${cuadra ? "rgba(74,222,128,0.3)" : "rgba(248,113,113,0.3)"}`,
+              }}>
+                {cuadra ? "✓ Cuadra" : "⚠️ No cuadra, revisar"}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    );
+  }
+
+  // Bloque colapsable "Jugadas" con jugadas_log
+  function renderJugadas(p) {
+    let log = p.jugadas_log;
+    if (typeof log === "string") { try { log = JSON.parse(log); } catch { log = null; } }
+    if (!Array.isArray(log)) log = [];
+    const nombre1 = p.jugador1_nombre || "Jugador 1";
+    const nombre2 = p.jugador2_nombre || "Jugador 2";
+    function textoJugada(e) {
+      const t = formatearEntradaJugadaLog(e, { soyJugador1: true, rivalNombreCorto: nombre2 }) || e.tipo;
+      return e.jugador === "j1" ? t.replace(/^Vos/, nombre1) : t;
+    }
+    return (
+      <div style={{ ...CARD, marginBottom:12 }}>
+        <button
+          onClick={() => setJugadasAbiertas(a => !a)}
+          style={{ width:"100%", display:"flex", justifyContent:"space-between", alignItems:"center", background:"none", border:"none", padding:0, cursor:"pointer", color:"#4ade80", fontFamily:"'Lato',sans-serif", fontSize:11, letterSpacing:2, textTransform:"uppercase" }}
+        >
+          <span>Jugadas ({log.length})</span>
+          <span>{jugadasAbiertas ? "▾" : "▸"}</span>
+        </button>
+        {jugadasAbiertas && (
+          log.length === 0 ? (
+            <div style={{ textAlign:"center", color:"#6b7280", padding:12, fontSize:12 }}>Sin jugadas registradas</div>
+          ) : (
+            <div style={{ marginTop:10, maxHeight:320, overflowY:"auto" }}>
+              {log.map((e, i) => {
+                const hora = typeof e.id === "number" && e.id > 1e12
+                  ? new Date(Math.floor(e.id)).toLocaleTimeString("es-AR", { hour:"2-digit", minute:"2-digit", second:"2-digit" })
+                  : "";
+                return (
+                  <div key={i} style={{ display:"flex", gap:8, fontSize:12, padding:"4px 0", borderBottom:"1px solid rgba(255,255,255,0.05)", color:"#e2f5e9" }}>
+                    <span style={{ color:"#4b5563", minWidth:22, textAlign:"right" }}>{i + 1}</span>
+                    {hora && <span style={{ color:"#6b7280", flexShrink:0 }}>{hora}</span>}
+                    <span style={{ minWidth:0, wordBreak:"break-word" }}>{textoJugada(e)}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        )}
+      </div>
+    );
+  }
+
   /* ── Detalle de partida ── */
+  if (partidaSel?.eliminada) {
+    return (
+      <>
+        <button onClick={() => setPartidaSel(null)} style={BACK_BTN}>{BACK_ICON} Volver a partidas</button>
+        <div style={{ fontSize:11, color:"#4ade80", letterSpacing:2, textTransform:"uppercase", marginBottom:12 }}>Detalle de partida</div>
+        <div style={{ ...CARD, marginBottom:12 }}>
+          <div style={{ fontSize:11, color:"#6b7280", marginBottom:8 }}>Código: <strong style={{ color:"#9ca3af" }}>{partidaSel.codigo}</strong></div>
+          <div style={{ fontSize:13, color:"#fbbf24" }}>La partida ya no existe (sala cancelada o borrada)</div>
+        </div>
+        {renderMovimientos(partidaSel)}
+      </>
+    );
+  }
   if (partidaSel) {
     const rake = rakeMap[partidaSel.codigo] || 0;
     const finalizada = esFinalizada(partidaSel);
@@ -783,6 +981,18 @@ function TabPartidas() {
               )}
             </div>
           </div>
+
+          {(partidaSel.revancha_de || revanchaHija) && (
+            <div style={{ fontSize:11, color:"#9ca3af", marginBottom:12, display:"flex", flexDirection:"column", gap:3 }}>
+              {partidaSel.revancha_de && (
+                <div>Revancha de <button onClick={() => buscarPartidaPorCodigo(partidaSel.revancha_de)} style={BTN_CODIGO}>{partidaSel.revancha_de}</button></div>
+              )}
+              {revanchaHija && (
+                <div>Tuvo revancha: <button onClick={() => buscarPartidaPorCodigo(revanchaHija)} style={BTN_CODIGO}>{revanchaHija}</button></div>
+              )}
+            </div>
+          )}
+          {msgBusqueda && <div style={{ fontSize:12, color:"#f87171", marginBottom:12 }}>{msgBusqueda}</div>}
 
           {/* Jugadores */}
           <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:16 }}>
@@ -850,6 +1060,9 @@ function TabPartidas() {
             </div>
           )}
         </div>
+
+        {renderMovimientos(partidaSel)}
+        {renderJugadas(partidaSel)}
       </>
     );
   }
@@ -859,6 +1072,26 @@ function TabPartidas() {
   return (
     <>
       <MarketingConfig />
+
+      {/* ── Buscador por código ── */}
+      <div style={{ marginBottom:14 }}>
+        <div style={{ display:"flex", gap:8 }}>
+          <input
+            value={codigoBusqueda}
+            onChange={e => { setCodigoBusqueda(e.target.value.toUpperCase().replace(/\s/g, "").slice(0, 6)); setMsgBusqueda(""); }}
+            onKeyDown={e => { if (e.key === "Enter") buscarPartidaPorCodigo(codigoBusqueda); }}
+            placeholder="Buscar partida por código"
+            maxLength={6}
+            style={{ ...INPUT_STYLE, flex:1, letterSpacing:2, textTransform:"uppercase" }}
+          />
+          <button
+            onClick={() => buscarPartidaPorCodigo(codigoBusqueda)}
+            disabled={!codigoBusqueda || buscando}
+            style={{ ...BTN_SM("#4ade80"), opacity: (!codigoBusqueda || buscando) ? 0.5 : 1 }}
+          >{buscando ? "..." : "Buscar"}</button>
+        </div>
+        {msgBusqueda && <div style={{ fontSize:12, color:"#f87171", marginTop:6 }}>{msgBusqueda}</div>}
+      </div>
 
       {/* ── Selector de período ── */}
       <div style={{ marginBottom:14 }}>
@@ -1363,8 +1596,9 @@ function TabFinanzas({ rol = 'admin' }) {
       const { error } = await supabase.rpc(rpc, { p_id: id });
       if (error) { console.error(`[TabFinanzas] ${rpc} error:`, error); alert(error.message || "No se pudo procesar el retiro."); setProcesando(null); return; }
     } else {
-      const { error } = await supabase.from("transacciones").update({ estado: nuevoEstado }).eq("id", id);
-      if (error) { console.error("[TabFinanzas] cambiarEstado error:", error); setProcesando(null); return; }
+      // Solo los retiros se resuelven desde acá: el resto de las transacciones no se modifica desde el cliente
+      setProcesando(null);
+      return;
     }
 
     setTransacciones(prev => prev.map(t => t.id === id ? { ...t, estado: nuevoEstado } : t));
@@ -1436,6 +1670,7 @@ function TabFinanzas({ rol = 'admin' }) {
                   </div>
                   <div style={{ fontSize: 11, color: "#6b7280", marginTop: 2 }}>
                     {fechaHora(t.created_at)}{t.tipo !== 'retiro' && t.nota ? ` · ${t.nota}` : ""}
+                    <TagPartida codigo={t.partida_codigo} />
                   </div>
                   {t.tipo === 'retiro' && t.nota && (
                     <div style={{ display:"flex", alignItems:"center", gap:6, marginTop:4 }}>
@@ -1578,6 +1813,7 @@ function TabFinanzas({ rol = 'admin' }) {
                         </div>
                         <div style={{ fontSize: 11, color: "#9ca3af" }}>{fechaHora(m.created_at)}</div>
                         {m.nota && <div style={{ fontSize: 11, color: "#6b7280", marginTop: 3, fontStyle: "italic" }}>"{m.nota}"</div>}
+                        {m.partida_codigo && <div style={{ marginTop: 3 }}><TagPartida codigo={m.partida_codigo} /></div>}
                         {m.tipo === 'ajuste' && m.ejecutado_por && <div style={{ fontSize: 11, color: "#a78bfa", marginTop: 3 }}>Por: {m.ejecutado_por}</div>}
                         {m.tipo === 'ajuste' && m.saldo_anterior != null && m.saldo_nuevo != null && <div style={{ fontSize: 11, color: "#6b7280", marginTop: 2 }}>{formatARS(m.saldo_anterior)} → {formatARS(m.saldo_nuevo)}</div>}
                       </div>
