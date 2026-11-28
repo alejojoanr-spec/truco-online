@@ -1839,7 +1839,7 @@ function TabSoporte({ ejecutadoPor, usuarioId }) {
                 </div>
                 <div style={{ fontSize: 10, color: "#4b5563", marginTop: 3 }}>
                   {new Date(m.created_at).toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" })}
-                  {m.es_admin && <span style={{ color: "#4ade80", marginLeft: 4 }}>· {m.autor_nombre}</span>}
+                  {m.es_admin && <span style={{ color: "#4ade80", marginLeft: 4 }}>· {m.es_bot ? "Soporte (automático)" : m.autor_nombre}</span>}
                 </div>
               </div>
             ))

@@ -11,30 +11,25 @@ const OPCIONES_RAPIDAS = [
   { id: "partida",       label: "Tengo un problema con una partida" },
 ];
 
+// Los textos del bot viven en el servidor (función bot_soporte); acá solo quedan los de la interfaz
 const FLUJO_MSGS = {
-  transferencia: {
-    inicial:      "¡Genial! Para acreditar tu saldo más rápido, pasame el código de operación de la transferencia.",
-    confirmacion: "Recibido ✅. Un administrador va a verificarlo y te acreditamos el saldo en breve.",
-    placeholder:  "Código de operación...",
-  },
-  retiro: {
-    inicial:      "Para procesar tu retiro, pasame el alias o CBU de la cuenta a la que querés que transfiramos el dinero.",
-    confirmacion: "Recibido ✅. Un administrador va a procesar tu retiro a la brevedad.",
-    placeholder:  "Alias o CBU...",
-  },
-  partida: {
-    inicial:      "Contame qué problema tuviste durante la partida, así lo podemos revisar.",
-    confirmacion: "Gracias, ya quedó registrado. Un asesor lo va a revisar.",
-    placeholder:  "Describí el problema...",
-  },
+  transferencia: { placeholder: "Código de operación..." },
+  retiro:        { placeholder: "Alias o CBU..." },
+  partida:       { placeholder: "Describí el problema..." },
 };
 
 function detectarFlujo(msgs) {
   if (!msgs || msgs.length === 0) return null;
   const last = msgs[msgs.length - 1];
+  if (last.es_bot) {
+    // Mensaje del bot con marca: el flujo sigue abierto solo si fue un "_inicial" con confirmación (no retiro)
+    const clave = last.bot_clave || "";
+    if (clave.endsWith("_inicial") && clave !== "retiro_inicial") return clave.slice(0, clave.indexOf("_"));
+    return null;
+  }
   if (!last.es_admin) return null;
+  // Mensajes viejos de admin, anteriores a la marca es_bot (no incluye "alias o CBU": ese flujo ya no tiene confirmación)
   if (last.mensaje.includes("código de operación")) return "transferencia";
-  if (last.mensaje.includes("alias o CBU"))          return "retiro";
   if (last.mensaje.includes("Contame qué problema")) return "partida";
   return null;
 }
@@ -120,15 +115,6 @@ export default function BotonSoporte({ perfil }) {
     return nuevoCaso.id;
   }
 
-  async function insertarMensajeBot(cId, mensaje) {
-    const { data } = await supabase
-      .from("mensajes_soporte")
-      .insert({ caso_id: cId, autor_id: null, autor_nombre: "Soporte", es_admin: true, mensaje })
-      .select()
-      .single();
-    return data;
-  }
-
   async function seleccionarOpcion(tipo) {
     if (enviando) return;
     setEnviando(true);
@@ -143,10 +129,11 @@ export default function BotonSoporte({ perfil }) {
       .single();
     if (msgUsuario) setMensajes(prev => prev.find(m => m.id === msgUsuario.id) ? prev : [...prev, msgUsuario]);
 
-    const msgBot = await insertarMensajeBot(cId, FLUJO_MSGS[tipo].inicial);
+    const { data: msgBot, error: errBot } = await supabase.rpc("bot_soporte", { p_caso_id: cId, p_clave: `${tipo}_inicial` });
     if (msgBot) setMensajes(prev => prev.find(m => m.id === msgBot.id) ? prev : [...prev, msgBot]);
 
-    setFlujoBot(tipo);
+    // "retiro" no tiene confirmación (el bot manda al usuario a la opción Retirar): no se abre flujo
+    if (!errBot && tipo !== "retiro") setFlujoBot(tipo);
     setEnviando(false);
   }
 
@@ -166,10 +153,10 @@ export default function BotonSoporte({ perfil }) {
     if (nuevoMsg) setMensajes(prev => prev.find(m => m.id === nuevoMsg.id) ? prev : [...prev, nuevoMsg]);
     setTexto("");
 
-    if (flujoBot && FLUJO_MSGS[flujoBot]?.confirmacion) {
-      const confirmacion = FLUJO_MSGS[flujoBot].confirmacion;
+    if (flujoBot) {
+      const clave = `${flujoBot}_confirmacion`;
       setFlujoBot(null);
-      const msgBot = await insertarMensajeBot(cId, confirmacion);
+      const { data: msgBot } = await supabase.rpc("bot_soporte", { p_caso_id: cId, p_clave: clave });
       if (msgBot) setMensajes(prev => prev.find(m => m.id === msgBot.id) ? prev : [...prev, msgBot]);
     }
 
