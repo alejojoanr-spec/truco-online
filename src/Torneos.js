@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { supabase } from "./supabase";
 import { esperaReintento } from "./reintentos";
+import BracketTorneo, { normalizarBracket } from "./BracketTorneo";
 import { crearTorneo as crearTorneoApi, unirseATorneo as unirseATorneoApi, salirDeTorneo as salirDeTorneoApi } from "./torneosApi";
 import { soportaPush, estadoNotificaciones, activarNotificaciones, desactivarNotificaciones, esAppInstalada, esCelular } from "./notificaciones";
 
@@ -42,6 +43,25 @@ export default function Torneos({ user, perfil, onVolver, onIrAPartidaTorneo, on
   const [mostrarAvisoInstalar, setMostrarAvisoInstalar] = useState(false);
 
   useEffect(() => { cargarTorneos(); }, []);
+
+  // Nombre y avatar de los jugadores del cuadro (perfiles_publicos): se piden solo los que todavía no se tienen
+  const [perfilesTorneo, setPerfilesTorneo] = useState({});
+  const perfilesTorneoRef = useRef({});
+  perfilesTorneoRef.current = perfilesTorneo;
+  useEffect(() => {
+    const ids = new Set(jugadoresTorneo.map(j => j.jugador_id).filter(Boolean));
+    const rondas = normalizarBracket(torneoSeleccionado?.bracket) || [];
+    rondas.forEach(r => r.duelos.forEach(d => { [d.jugador1, d.jugador2, d.ganador].forEach(id => { if (id) ids.add(id); }); }));
+    const faltan = [...ids].filter(id => !perfilesTorneoRef.current[id]);
+    if (faltan.length === 0) return;
+    let vivo = true;
+    supabase.from("perfiles_publicos").select("usuario_id, nombre, avatar").in("usuario_id", faltan)
+      .then(({ data }) => {
+        if (!vivo || !data) return;
+        setPerfilesTorneo(prev => ({ ...prev, ...Object.fromEntries(data.map(p => [p.usuario_id, p])) }));
+      });
+    return () => { vivo = false; };
+  }, [jugadoresTorneo, torneoSeleccionado?.bracket]);
 
   useEffect(() => {
     let vivo = true;
@@ -109,10 +129,22 @@ export default function Torneos({ user, perfil, onVolver, onIrAPartidaTorneo, on
       }
     }
 
+    // Cambio del torneo (por el canal o por una lectura): se actualiza la cabecera y el cuadro, se vuelve a leer la lista de jugadores
+    function aplicarTorneo(nuevo) {
+      if (nuevo?.id === torneoId) setTorneoSeleccionado(prev => (prev && prev.id === torneoId ? { ...prev, ...nuevo } : prev));
+    }
+    async function leerJugadores() {
+      const { data } = await supabase.from("torneo_jugadores").select("*").eq("torneo_id", torneoId).order("posicion");
+      if (activo && data) setJugadoresTorneo(data);
+    }
+
     // Lectura de la base: al entrar al detalle y cada vez que el canal se reconecta (por si se perdió un evento)
     async function leerTorneo() {
       const { data } = await supabase.from("torneos").select("*").eq("id", torneoId).maybeSingle();
-      if (activo) irSiHayPartida(data);
+      if (!activo) return;
+      aplicarTorneo(data);
+      leerJugadores();
+      irSiHayPartida(data);
     }
 
     function crearCanal() {
@@ -122,7 +154,12 @@ export default function Torneos({ user, perfil, onVolver, onIrAPartidaTorneo, on
       token = miToken;
       channelRef.current = supabase.channel(`torneo-${torneoId}`)
         .on("postgres_changes", { event: "*", schema: "public", table: "torneos", filter: `id=eq.${torneoId}` },
-          (payload) => { if (token === miToken) irSiHayPartida(payload.new); }
+          (payload) => {
+            if (token !== miToken) return;
+            aplicarTorneo(payload.new);
+            leerJugadores();
+            irSiHayPartida(payload.new);
+          }
         )
         .subscribe((status) => {
           if (token !== miToken) return;
@@ -264,6 +301,10 @@ export default function Torneos({ user, perfil, onVolver, onIrAPartidaTorneo, on
             <div style={{ fontSize:14,color:"#4ade80",marginTop:8 }}>🎮 Torneo gratuito</div>
           )}
         </div>
+
+        {torneoSeleccionado.bracket && (
+          <BracketTorneo bracket={torneoSeleccionado.bracket} jugadores={jugadoresTorneo} perfiles={perfilesTorneo} userId={user.id} />
+        )}
 
         <div style={{ background:"rgba(0,0,0,0.4)",border:"1px solid #2d6a4f",borderRadius:12,padding:16,marginBottom:16 }}>
           <div style={{ fontSize:11,color:"#4ade80",letterSpacing:2,marginBottom:12 }}>JUGADORES INSCRIPTOS</div>
