@@ -166,6 +166,8 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
   const entrarRevanchaRef = useRef(null); // siempre apunta a la versión actual de entrarARevancha (la usa el handler del canal)
   const salaEnEsperaRef = useRef(null); // codigo de sala propia en "esperando"; se limpia al entrar a jugando o al cancelar
   const [displayTimer, setDisplayTimer] = useState(null);
+  const [rivalSinConexionDesde, setRivalSinConexionDesde] = useState(null); // ms desde que el rival perdió la conexión (null = no se muestra el aviso)
+  const [ahoraConexion, setAhoraConexion] = useState(() => Date.now()); // reloj de 1 s del aviso, solo corre mientras se ve
   const displayTimerIntervalRef = useRef(null);
   const timerAutoFiredRef = useRef(null);
   const irseAlMazoRef = useRef(null);
@@ -185,11 +187,21 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
   const rivalPresenteRef = useRef(false); // presencia Realtime: el rival está en el canal de la partida
   const presenciaListaRef = useRef(false); // hubo al menos un sync de presencia en el canal actual (si es false, no se sabe nada del rival)
   const rivalVistoRef = useRef(false); // el rival apareció en la presencia del canal actual (si nunca se lo vio, no se bloquea la revancha: puede tener una versión vieja sin presencia)
+  const rivalAusenteDesdeRef = useRef(null); // ms desde que el rival dejó la presencia (aviso de "rival sin conexión" durante la partida)
+  const rivalOffTimerRef = useRef(null); // margen de 4 s antes de mostrar el aviso (distinto de presenciaTimerRef, que es de la revancha)
   const presenciaTimerRef = useRef(null); // margen de 5 s tras el leave del rival, por si solo fue un corte corto
   const revanchaEstadoRef = useRef(null); // espejo de revanchaEstado para los handlers del canal
 
   useEffect(() => { partidaRef.current = partida; }, [partida]);
   useEffect(() => { revanchaEstadoRef.current = revanchaEstado; }, [revanchaEstado]);
+  // El aviso solo vale mientras la partida está en juego
+  const avisoRivalSinConexion = rivalSinConexionDesde != null && partida?.estado === "jugando" && !partida?.ganador_id;
+  useEffect(() => {
+    if (!avisoRivalSinConexion) return;
+    setAhoraConexion(Date.now());
+    const id = setInterval(() => setAhoraConexion(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [avisoRivalSinConexion]);
   // Margen de presencia: se cancela al cambiar el estado de la revancha (termina la espera, entro, acepto, rechazo...) y al desmontar
   useEffect(() => () => {
     if (presenciaTimerRef.current) { clearTimeout(presenciaTimerRef.current); presenciaTimerRef.current = null; }
@@ -368,6 +380,10 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
 
   useEffect(() => {
     if (!codigo) return;
+    // Una sola vez por partida (no por cada reconexión del canal): si el rival ya se había ido, no se pierde esa información
+    rivalVistoRef.current = false;
+    rivalAusenteDesdeRef.current = null;
+    setRivalSinConexionDesde(null);
 
     function procesarCambio(p) {
       if (!p) return;
@@ -461,6 +477,25 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       const rivalId = p ? (soyJugador1 ? p.jugador2_id : p.jugador1_id) : null;
       return rivalId ? key === rivalId : key !== user.id;
     }
+    // Aviso "rival sin conexión": se cancela todo (margen de 4 s, momento de la ausencia y cartel)
+    function limpiarAvisoRivalSinConexion() {
+      if (rivalOffTimerRef.current) { clearTimeout(rivalOffTimerRef.current); rivalOffTimerRef.current = null; }
+      rivalAusenteDesdeRef.current = null;
+      setRivalSinConexionDesde(null);
+    }
+    // El rival no está en la presencia: si ya lo había visto y la partida sigue, tras 4 s ausente se muestra el aviso
+    function evaluarRivalAusente() {
+      if (!presenciaListaRef.current || !rivalVistoRef.current || rivalPresenteRef.current) return;
+      if (partidaRef.current?.estado !== "jugando") return;
+      if (rivalAusenteDesdeRef.current == null) rivalAusenteDesdeRef.current = Date.now();
+      if (rivalOffTimerRef.current) return;
+      const espera = Math.max(0, 4000 - (Date.now() - rivalAusenteDesdeRef.current));
+      rivalOffTimerRef.current = setTimeout(() => {
+        rivalOffTimerRef.current = null;
+        if (rivalPresenteRef.current || !presenciaListaRef.current || partidaRef.current?.estado !== "jugando") return;
+        setRivalSinConexionDesde(rivalAusenteDesdeRef.current);
+      }, espera);
+    }
     function limpiarMargenPresencia() {
       if (presenciaTimerRef.current) { clearTimeout(presenciaTimerRef.current); presenciaTimerRef.current = null; }
     }
@@ -469,12 +504,14 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       rivalPresenteRef.current = true;
       rivalVistoRef.current = true;
       limpiarMargenPresencia();
+      limpiarAvisoRivalSinConexion();
     }
     function actualizarPresenciaDesdeEstado(ch) {
       const estado = ch.presenceState();
       const presente = Object.entries(estado).some(([key, metas]) => esClaveRival(key) && metas.length > 0);
       presenciaListaRef.current = true;
-      if (presente) marcarRivalPresente(); else rivalPresenteRef.current = false;
+      if (presente) marcarRivalPresente();
+      else { rivalPresenteRef.current = false; evaluarRivalAusente(); }
     }
     // Venció el margen de 5 s sin que el rival volviera: según el estado de la revancha, corto la espera o cierro el cartel
     function alVencerMargenPresencia() {
@@ -506,8 +543,10 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       // Canal nuevo: todavía no sé nada de la presencia del rival (la solicitud de revancha falla abierto hasta el primer sync)
       rivalPresenteRef.current = false;
       presenciaListaRef.current = false;
-      rivalVistoRef.current = false;
       if (presenciaTimerRef.current) { clearTimeout(presenciaTimerRef.current); presenciaTimerRef.current = null; }
+      // Mi canal se recrea: no sé nada del rival hasta el próximo sync, así que el aviso se oculta (el momento de la ausencia se conserva)
+      if (rivalOffTimerRef.current) { clearTimeout(rivalOffTimerRef.current); rivalOffTimerRef.current = null; }
+      setRivalSinConexionDesde(null);
       // Silenciar el canal que se reemplaza ANTES de removerlo (el nuevo token deja viejo al anterior),
       // para que su CLOSED no programe otro reintento ni toque el canal nuevo.
       const token = {};
@@ -523,6 +562,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
         .on("presence", { event: "leave" }, ({ key, currentPresences }) => {
           if (!esClaveRival(key) || (currentPresences && currentPresences.length > 0)) return; // sigue con otra pestaña en el canal
           rivalPresenteRef.current = false;
+          evaluarRivalAusente();
           // Margen de 5 s: si estoy esperando la respuesta (o me pidieron revancha) y el rival no vuelve, recién ahí corto
           if (revanchaEstadoRef.current === "esperando_rival" || revanchaEstadoRef.current === "rival_pide") {
             limpiarMargenPresencia();
@@ -548,6 +588,8 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
           if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
             console.warn("[Realtime] Canal caído:", status);
             presenciaListaRef.current = false; // canal caído: no sé si el rival está, la solicitud de revancha no se bloquea
+            if (rivalOffTimerRef.current) { clearTimeout(rivalOffTimerRef.current); rivalOffTimerRef.current = null; }
+            setRivalSinConexionDesde(null); // con mi propio canal caído no afirmo nada sobre el rival
             if (reconexionCanalTimerRef.current) return; // ya hay un reintento programado
             reconexionCanalTimerRef.current = setTimeout(() => {
               reconexionCanalTimerRef.current = null;
@@ -569,6 +611,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       presenciaListaRef.current = false;
       rivalVistoRef.current = false;
       if (presenciaTimerRef.current) { clearTimeout(presenciaTimerRef.current); presenciaTimerRef.current = null; }
+      limpiarAvisoRivalSinConexion();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [codigo, soyJugador1]);
@@ -1869,7 +1912,16 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
           {!resolviendoMano && (miTurno || partida?.accion_pendiente?.cantado_por === user.id) && (
             <button disabled={irseAlMazoBloqueado} onClick={() => irseAlMazo()} style={{ ...btnStyle("#7f1d1d","#f87171"), flex:"0 1 30%", minWidth:100, opacity: irseAlMazoBloqueado ? 0.5 : 1, cursor: irseAlMazoBloqueado ? "not-allowed" : "pointer" }}>Ir al mazo</button>
           )}
-          {estaEsperandoRival && (
+          {avisoRivalSinConexion && (() => {
+            const seg = Math.max(0, Math.floor((ahoraConexion - rivalSinConexionDesde) / 1000));
+            const mmss = `${Math.floor(seg / 60)}:${String(seg % 60).padStart(2, "0")}`;
+            return (
+              <div style={{ order:-1, flex:"1 1 100%", boxSizing:"border-box", textAlign:"center", padding:"7px 12px", borderRadius:10, background:"rgba(120,53,15,0.35)", border:"1px solid rgba(251,191,36,0.45)", color:"#fbbf24", fontSize:13, lineHeight:1.35, fontFamily:"'Lato',sans-serif", pointerEvents:"none" }}>
+                📡 Tu rival perdió la conexión · hace {mmss}. Si no vuelve, ganás la partida
+              </div>
+            );
+          })()}
+          {estaEsperandoRival && !avisoRivalSinConexion && (
             <div style={{ padding:"9px 18px", borderRadius:10, background:"rgba(0,0,0,0.35)", border:"1px solid rgba(45,106,79,0.4)", color:"#9ca3af", fontSize:16, fontFamily:"'Lato',sans-serif", letterSpacing:0.65, pointerEvents:"none" }}>
               ⏳ Esperando a tu rival…
             </div>
