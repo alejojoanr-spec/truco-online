@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { resolverGanadorMano, calcularFalta, valorTruco, resolverEnvido } from "./trucoReglas";
+import { resolverGanadorMano, calcularFalta, valorTruco } from "./trucoReglas";
 import { supabase } from "./supabase";
 import { esperaReintento } from "./reintentos";
 import { avatarSrc } from "./avatares";
@@ -179,6 +179,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
   const ultimoCantoMostradoRef = useRef(null);
   const resolviendoManoRef = useRef(false);
   const refetchPartidaRef = useRef(null);
+  const aplicarFilaPartidaRef = useRef(null); // aplica una fila de partidas (la devuelta por una RPC) igual que una de Realtime
   const reconectarRef = useRef(null);
   const reconectandoRef = useRef(false);
   const reconexionTimerRef = useRef(null);
@@ -468,6 +469,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       setPartida(data); procesarCambio(data);
     }
     refetchPartidaRef.current = refetchPartida;
+    aplicarFilaPartidaRef.current = (fila) => { setPartida(fila); procesarCambio(fila); };
 
     let intentosCanal = 0; // no se reinicia al recrear el canal; vuelve a 0 con SUBSCRIBED
 
@@ -1156,7 +1158,6 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     respuestaCantoEjecutandoRef.current = true;
     setRespuestaCantoBloqueada(true);
     reproducirVoz('quiero');
-    const puntosObj = partida.puntos || 15;
 
     if (acc.tipo === 'truco') {
       const { data: freshPartida, error: errFresh } = await supabase
@@ -1197,64 +1198,20 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       return;
     }
 
-    // Envido: fetch fresco antes de comparar y sumar
-    const { data: freshPartida, error: errFresh } = await supabase
-      .from("partidas")
-      .select("accion_pendiente, puntos1, puntos2, jugadas_log") // DEBUG TEMPORAL — PERSISTENCIA: agregar jugadas_log al select
-      .eq("codigo", codigo)
-      .single();
-    if (errFresh || !freshPartida?.accion_pendiente) {
-      console.error("quiero envido fetch fresco:", errFresh);
-      respuestaCantoEjecutandoRef.current = false;
-      setRespuestaCantoBloqueada(false);
-      return;
-    }
-    const accFresh = freshPartida.accion_pendiente;
-    if (accFresh.cantado_por === user.id) {
-      respuestaCantoEjecutandoRef.current = false;
-      setRespuestaCantoBloqueada(false);
-      return;
-    }
-
-    // Envido: comparar valores
-    const mano1 = JSON.parse(partida.mano_original_j1 || partida.mano_jugador1);
-    const mano2 = JSON.parse(partida.mano_original_j2 || partida.mano_jugador2);
-    const manoEsJ1 = (partida.mano_id || partida.jugador1_id) === partida.jugador1_id; // mismo criterio que jugarCarta: sin mano_id, el mano es j1
-    const { puntosJ1: v1, puntosJ2: v2, ganador: ganadorEnvJ } = resolverEnvido(mano1, mano2, manoEsJ1);
-    const ganadorEnv = ganadorEnvJ === "j1" ? partida.jugador1_id : partida.jugador2_id;
-    const miVal = soyJugador1 ? v1 : v2, rivalVal = soyJugador1 ? v2 : v1;
-
-    const ptosEnvido = accFresh.si_quiero;
-
-    addLog(`Quiero. Vos: ${miVal} | Rival: ${rivalVal}. +${ptosEnvido} para ${ganadorEnv === user.id ? 'vos' : 'rival'}`);
-
-    // Textos para los globos: el ganador muestra sus puntos, el perdedor "Son buenas"
-    const j1GanaEnv = ganadorEnv === partida.jugador1_id;
-    const envidoRes = {
-      texto_j1: j1GanaEnv ? `¡Son ${v1}!` : "Son buenas",
-      texto_j2: j1GanaEnv ? "Son buenas" : `¡Son ${v2}!`,
-    };
-
-    const np1 = (freshPartida.puntos1 || 0) + (ganadorEnv === partida.jugador1_id ? ptosEnvido : 0);
-    const np2 = (freshPartida.puntos2 || 0) + (ganadorEnv === partida.jugador2_id ? ptosEnvido : 0);
-    if (np1 >= puntosObj || np2 >= puntosObj) {
-      const ganadorId = np1 >= puntosObj ? partida.jugador1_id : partida.jugador2_id;
-      const updateGameOver = { accion_pendiente: null, truco_en_pausa: null, puntos1: np1, puntos2: np2, ganador_id: ganadorId, estado: "terminada", envido_resultado: envidoRes, finalizado_en: new Date().toISOString(), motivo_fin: "puntaje", debia_jugada_id: null, ultimo_canto: { tag: "quiero", por: user.id, ts: Date.now() } };
-      // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-      appendJugadasLog({ ...partida, ...freshPartida }, updateGameOver, { userId: user.id });
-      const { error } = await supabase.from("partidas").update(updateGameOver).eq("codigo", codigo);
-      if (error) console.error("quiero envido gameOver:", error);
+    // Envido: el servidor compara las manos, suma los puntos, escribe el historial y resuelve el fin de partida
+    const { data, error } = await supabase.rpc("responder_envido", { p_codigo: codigo, p_quiero: true });
+    if (error || !data) {
+      console.error("quiero envido (responder_envido):", error);
+      refetchPartidaRef.current?.(); // resincroniza con la fila real
     } else {
-      const updateContinua = { accion_pendiente: partida.truco_en_pausa || null, truco_en_pausa: null, puntos1: np1, puntos2: np2, turno_inicio: new Date().toISOString(), envido_resultado: envidoRes, ultimo_canto: { tag: "quiero", por: user.id, ts: Date.now() } };
-      // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-      appendJugadasLog({ ...partida, ...freshPartida }, updateContinua, { userId: user.id });
-      const { error } = await supabase.from("partidas").update(updateContinua).eq("codigo", codigo);
-      if (error) console.error("quiero envido:", error);
-      // Limpiar envido_resultado después de que ambos clientes alcancen a mostrarlo (2.5s display + margen de red)
-      setTimeout(async () => {
-        const { error: errClean } = await supabase.from("partidas").update({ envido_resultado: null }).eq("codigo", codigo);
-        if (errClean) console.error("quiero envido cleanup:", errClean);
-      }, 4000);
+      aplicarFilaPartidaRef.current?.(data);
+      if (data.estado !== "terminada") {
+        // Limpiar envido_resultado después de que ambos clientes alcancen a mostrarlo (2.5s display + margen de red)
+        setTimeout(async () => {
+          const { error: errClean } = await supabase.from("partidas").update({ envido_resultado: null }).eq("codigo", codigo);
+          if (errClean) console.error("quiero envido cleanup:", errClean);
+        }, 4000);
+      }
     }
     respuestaCantoEjecutandoRef.current = false;
     setRespuestaCantoBloqueada(false);
@@ -1270,41 +1227,13 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     const puntosObj = partida.puntos || 15;
 
     if (acc.tipo === 'envido') {
-      const { data: freshPartida, error: errFresh } = await supabase
-        .from("partidas")
-        .select("accion_pendiente, puntos1, puntos2, jugadas_log") // DEBUG TEMPORAL — PERSISTENCIA: agregar jugadas_log al select
-        .eq("codigo", codigo)
-        .single();
-      if (errFresh || !freshPartida?.accion_pendiente) {
-        console.error("noQuiero envido fetch fresco:", errFresh);
-        respuestaCantoEjecutandoRef.current = false;
-        setRespuestaCantoBloqueada(false);
-        return;
-      }
-      const accFresh = freshPartida.accion_pendiente;
-      if (accFresh.cantado_por === user.id) {
-        respuestaCantoEjecutandoRef.current = false;
-        setRespuestaCantoBloqueada(false);
-        return;
-      }
-      const callerEsJ1 = accFresh.cantado_por === partida.jugador1_id;
-      const np1 = (freshPartida.puntos1 || 0) + (callerEsJ1 ? accFresh.si_no : 0);
-      const np2 = (freshPartida.puntos2 || 0) + (!callerEsJ1 ? accFresh.si_no : 0);
-      addLog(`No quiero. El rival suma ${accFresh.si_no} pt${accFresh.si_no > 1 ? 's' : ''}.`);
-      const gameOver = np1 >= puntosObj || np2 >= puntosObj;
-      const ganadorId = np1 >= puntosObj ? partida.jugador1_id : partida.jugador2_id;
-      if (gameOver) {
-        const updateGameOver = { accion_pendiente: null, truco_en_pausa: null, puntos1: np1, puntos2: np2, ganador_id: ganadorId, estado: "terminada", finalizado_en: new Date().toISOString(), motivo_fin: "puntaje", debia_jugada_id: null, ultimo_canto: { tag: "no_quiero", por: user.id, ts: Date.now() } };
-        // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-        appendJugadasLog({ ...partida, ...freshPartida }, updateGameOver, { userId: user.id });
-        const { error } = await supabase.from("partidas").update(updateGameOver).eq("codigo", codigo);
-        if (error) console.error("noQuiero envido gameOver:", error);
+      // El servidor valida, suma los puntos, escribe el historial y resuelve el fin de partida
+      const { data, error } = await supabase.rpc("responder_envido", { p_codigo: codigo, p_quiero: false });
+      if (error || !data) {
+        console.error("noQuiero envido (responder_envido):", error);
+        refetchPartidaRef.current?.(); // resincroniza con la fila real
       } else {
-        const updateContinua = { accion_pendiente: partida.truco_en_pausa || null, truco_en_pausa: null, puntos1: np1, puntos2: np2, turno_inicio: new Date().toISOString(), ultimo_canto: { tag: "no_quiero", por: user.id, ts: Date.now() } };
-        // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-        appendJugadasLog({ ...partida, ...freshPartida }, updateContinua, { userId: user.id });
-        const { error } = await supabase.from("partidas").update(updateContinua).eq("codigo", codigo);
-        if (error) console.error("noQuiero envido:", error);
+        aplicarFilaPartidaRef.current?.(data);
       }
       respuestaCantoEjecutandoRef.current = false;
       setRespuestaCantoBloqueada(false);
