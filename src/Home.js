@@ -49,6 +49,7 @@ export default function Home({ user, perfil, onJugar, onCrearSalaPrivada, onUnir
   const [ranking, setRanking] = useState([]);
   const [countdown, setCountdown] = useState("");
   const [miPuesto, setMiPuesto] = useState(null);
+  const [rankingError, setRankingError] = useState(false); // falló la consulta del top 10
   const [mostrarTooltip, setMostrarTooltip] = useState(false);
   const [mostrarReglas, setMostrarReglas] = useState(false);
   const [mostrarConfirmSalir, setMostrarConfirmSalir] = useState(false);
@@ -203,32 +204,40 @@ export default function Home({ user, perfil, onJugar, onCrearSalaPrivada, onUnir
   async function abrirRanking() {
     setMenuAbierto(false);
     setMiPuesto(null);
+    setRankingError(false);
     setMostrarTooltip(false);
     const semana = getLunesActual();
-    const { data } = await supabase
+    const { data, error: errTop } = await supabase
       .from("ranking_semanal")
       .select("user_id, username, avatar, puntos")
       .eq("semana", semana)
       .order("puntos", { ascending: false })
       .limit(10);
+    if (errTop) {
+      // No se pudo cargar: se avisa en el modal y no se consulta "mi puesto" (no mostrar un puesto falso)
+      setRanking([]);
+      setRankingError(true);
+      setMostrarRanking(true);
+      return;
+    }
     const lista = data || [];
     setRanking(lista);
     // Si el usuario no está en el top 10, buscar su puesto
     const estaEnTop = lista.some(p => p.user_id === perfil?.usuario_id);
     if (!estaEnTop) {
-      const { data: miEntrada } = await supabase
+      const { data: miEntrada, error: errMia } = await supabase
         .from("ranking_semanal")
         .select("puntos")
         .eq("user_id", perfil?.usuario_id)
         .eq("semana", semana)
         .maybeSingle();
-      if (miEntrada) {
-        const { count } = await supabase
+      if (!errMia && miEntrada) {
+        const { count, error: errCount } = await supabase
           .from("ranking_semanal")
           .select("user_id", { count: "exact", head: true })
           .eq("semana", semana)
           .gt("puntos", miEntrada.puntos);
-        setMiPuesto({ posicion: (count || 0) + 1, puntos: miEntrada.puntos });
+        if (!errCount && count != null) setMiPuesto({ posicion: count + 1, puntos: miEntrada.puntos });
       }
     }
     setMostrarRanking(true);
@@ -496,7 +505,7 @@ export default function Home({ user, perfil, onJugar, onCrearSalaPrivada, onUnir
                 <div>+100 por victoria</div>
                 <div>+75 paliza <span style={{ color: "#6b7280" }}>(rival termina con menos de 5 pts)</span></div>
                 <div>+50 victoria ajustada <span style={{ color: "#6b7280" }}>(rival termina con 10 pts o más)</span></div>
-                <div>+25 el rival se fue al mazo</div>
+                <div style={{ marginTop: 4, fontSize: 11, color: "#6b7280" }}>Solo cuentan partidas contra jugadores (no contra la IA)</div>
               </div>
             )}
 
@@ -508,7 +517,10 @@ export default function Home({ user, perfil, onJugar, onCrearSalaPrivada, onUnir
 
             {/* Lista */}
             <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 }}>
-              {ranking.length === 0 && (
+              {rankingError && (
+                <div style={{ color: "#f87171", fontSize: 13, padding: "20px 0" }}>No se pudo cargar el ranking</div>
+              )}
+              {!rankingError && ranking.length === 0 && (
                 <div style={{ color: "#6b7280", fontSize: 13, padding: "20px 0" }}>Sin partidas esta semana aún</div>
               )}
               {ranking.map((p, i) => (

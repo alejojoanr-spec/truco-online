@@ -5,7 +5,6 @@ import { btnStyle, GLOBO_TEXTOS } from "./GameComponents";
 import { MesaJuego } from "./MesaJuego";
 import { supabase } from "./supabase";
 import { esperaReintento } from "./reintentos";
-import { sumarPuntosRanking } from "./ranking";
 import Auth from "./Auth";
 import Multijugador from "./Multijugador";
 import Terminos from "./Terminos";
@@ -205,7 +204,6 @@ function TrucoApp({ user, perfil, setPerfil, onLogout, onMultijugador, onVerTerm
   const esperandoRespuestaEnvidoRef = useRef(false);
   const envidoPropioPendienteRef = useRef(false);
   const responderEnvidoRef = useRef(null);
-  const rivalFueAlMazoRef = useRef(false);
   const pendingJugarRivalRef = useRef(null);
   const puntosJugadorRef = useRef(0);
   const puntosRivalRef = useRef(0);
@@ -315,7 +313,7 @@ function TrucoApp({ user, perfil, setPerfil, onLogout, onMultijugador, onVerTerm
     setCartaSeleccionada(null);
     setEnvidoCantadoPor(null); setEnvidoMonto({ quiero: 0, noquiero: 0 });
     setGloboJugadorTexto(null); setGloboRivalTexto(null);
-    pendingJugarRivalRef.current = null; rivalFueAlMazoRef.current = false;
+    pendingJugarRivalRef.current = null;
     reproducirSonidoRepartir();
   }
 
@@ -409,7 +407,6 @@ function TrucoApp({ user, perfil, setPerfil, onLogout, onMultijugador, onVerTerm
       if (disponibles.every(c => valorTruco(c) < 5) && Math.random() < 0.4) {
         mostrarGlobo("rival", "me_voy_al_mazo");
         addLog("Rival: Me voy al mazo.");
-        rivalFueAlMazoRef.current = true;
         setTimeout(() => resolverMano("jugador", puntoEnvidoPorMazo()), 500);
         return;
       }
@@ -495,7 +492,6 @@ function TrucoApp({ user, perfil, setPerfil, onLogout, onMultijugador, onVerTerm
         juegoTerminado = true;
         setFasePartida("fin"); setGanadorPartida("jugador");
         actualizarEstadisticas(true);
-        sumarPuntosRanking(user, perfil, ptsR, rivalFueAlMazoRef.current).catch(() => {});
         addLog("🏆 ¡GANASTE LA PARTIDA!");
         reproducirSonidoVictoria();
       } else {
@@ -527,7 +523,7 @@ function TrucoApp({ user, perfil, setPerfil, onLogout, onMultijugador, onVerTerm
         setNivelTrucoAceptado(0); setDerechoTrucoDe(null);
         setCartaSeleccionada(null); setGloboJugadorTexto(null); setGloboRivalTexto(null); addLog("🃏 Nueva mano repartida");
         setEnvidoCantadoPor(null); setEnvidoMonto({ quiero: 0, noquiero: 0 });
-        pendingJugarRivalRef.current = null; rivalFueAlMazoRef.current = false;
+        pendingJugarRivalRef.current = null;
         reproducirSonidoRepartir();
       }
     }, 1500);
@@ -546,7 +542,6 @@ function TrucoApp({ user, perfil, setPerfil, onLogout, onMultijugador, onVerTerm
       if (rand < 0.3) {
         reproducirVoz('no_quiero');
         mostrarGlobo("rival", "me_voy_al_mazo");
-        rivalFueAlMazoRef.current = true;
         setEstadoTruco("noquiero"); addLog("Rival: No quiero");
         addLog("✅ Ganaste 1 punto"); setPuntosJugador(p => p + 1); reproducirSonidoPunto();
       } else if (rand < 0.55) {
@@ -610,7 +605,6 @@ function TrucoApp({ user, perfil, setPerfil, onLogout, onMultijugador, onVerTerm
         } else {
           reproducirVoz('no_quiero');
           mostrarGlobo("rival", "me_voy_al_mazo");
-          rivalFueAlMazoRef.current = true;
           setEstadoTruco("noquiero"); addLog("Rival: No quiero");
           addLog("✅ Ganaste 3 puntos"); setPuntosJugador(p => p + 3); reproducirSonidoPunto();
           setTimeout(() => jugarRival(pending.jugadasJ, pending.mesaJ, pending.jugadasR), 700);
@@ -636,7 +630,6 @@ function TrucoApp({ user, perfil, setPerfil, onLogout, onMultijugador, onVerTerm
         } else {
           reproducirVoz('no_quiero');
           mostrarGlobo("rival", "me_voy_al_mazo");
-          rivalFueAlMazoRef.current = true;
           setEstadoTruco("noquiero");
           addLog("Rival: No quiero"); addLog("✅ Ganaste 2 puntos");
           setPuntosJugador(p => p + 2); reproducirSonidoPunto();
@@ -656,7 +649,6 @@ function TrucoApp({ user, perfil, setPerfil, onLogout, onMultijugador, onVerTerm
         } else {
           reproducirVoz('no_quiero');
           mostrarGlobo("rival", "me_voy_al_mazo");
-          rivalFueAlMazoRef.current = true;
           setEstadoTruco("noquiero");
           addLog("Rival: No quiero"); addLog("✅ Ganaste 3 puntos");
           setPuntosJugador(p => p + 3); reproducirSonidoPunto();
@@ -840,7 +832,6 @@ function TrucoApp({ user, perfil, setPerfil, onLogout, onMultijugador, onVerTerm
         } else {
           reproducirVoz('no_quiero');
           mostrarGlobo("rival", "me_voy_al_mazo");
-          rivalFueAlMazoRef.current = true;
           setEstadoTruco("noquiero");
           addLog("Rival: No quiero"); addLog("✅ Ganaste 2 puntos");
           setPuntosJugador(p => p + 2); reproducirSonidoPunto();

@@ -4,7 +4,6 @@ import { supabase } from "./supabase";
 import { esperaReintento } from "./reintentos";
 import { avatarSrc } from "./avatares";
 import { leerConfig } from "./Configuracion";
-import { sumarPuntosRanking } from "./ranking";
 import { btnStyle, GLOBO_TEXTOS } from "./GameComponents";
 import { MesaJuego } from "./MesaJuego";
 import { tienePartidaActiva } from "./partidasApi";
@@ -183,8 +182,18 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
   const reconexionTimerRef = useRef(null);
   const reconexionCanalTimerRef = useRef(null); // reintento programado tras caída del canal de la partida
   const canalVigenteRef = useRef(null); // token del canal actual; el status de un canal reemplazado se ignora
+  const rivalPresenteRef = useRef(false); // presencia Realtime: el rival está en el canal de la partida
+  const presenciaListaRef = useRef(false); // hubo al menos un sync de presencia en el canal actual (si es false, no se sabe nada del rival)
+  const rivalVistoRef = useRef(false); // el rival apareció en la presencia del canal actual (si nunca se lo vio, no se bloquea la revancha: puede tener una versión vieja sin presencia)
+  const presenciaTimerRef = useRef(null); // margen de 5 s tras el leave del rival, por si solo fue un corte corto
+  const revanchaEstadoRef = useRef(null); // espejo de revanchaEstado para los handlers del canal
 
   useEffect(() => { partidaRef.current = partida; }, [partida]);
+  useEffect(() => { revanchaEstadoRef.current = revanchaEstado; }, [revanchaEstado]);
+  // Margen de presencia: se cancela al cambiar el estado de la revancha (termina la espera, entro, acepto, rechazo...) y al desmontar
+  useEffect(() => () => {
+    if (presenciaTimerRef.current) { clearTimeout(presenciaTimerRef.current); presenciaTimerRef.current = null; }
+  }, [revanchaEstado]);
 
   // Persistir partida activa en localStorage para sobrevivir recargas y cierres de pestaña
   useEffect(() => {
@@ -235,8 +244,8 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     const ganoPartida = p.ganador_id === user.id;
     if (ganoPartida) {
       reproducirSonidoVictoria();
-      const rivalPuntos = soyJugador1 ? (p.puntos2 || 0) : (p.puntos1 || 0);
-      sumarPuntosRanking(user, perfil, rivalPuntos, false).catch(() => {});
+      // El servidor suma los puntos del ranking semanal (sin bloquear la pantalla de resultado)
+      supabase.rpc("sumar_puntos_ranking", { p_codigo: p.codigo }).then(({ error }) => { if (error) console.warn("[Ranking]", error.message); });
     } else {
       reproducirSonidoDerrota();
     }
@@ -362,7 +371,8 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
 
     function procesarCambio(p) {
       if (!p) return;
-      const eventosPartida = partidaRef.current
+      // Solo se comparan filas de la misma partida (si el estado local todavía es de otra, no se inventan líneas de log)
+      const eventosPartida = partidaRef.current && partidaRef.current.codigo === p.codigo
         ? derivarEventosPartida(partidaRef.current, p, { userId: user.id })
         : [];
 
@@ -445,17 +455,80 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
 
     let intentosCanal = 0; // no se reinicia al recrear el canal; vuelve a 0 con SUBSCRIBED
 
+    // Presencia: el rival es el id de la partida distinto del mío (si todavía no tengo la partida, cualquier clave que no sea la mía)
+    function esClaveRival(key) {
+      const p = partidaRef.current;
+      const rivalId = p ? (soyJugador1 ? p.jugador2_id : p.jugador1_id) : null;
+      return rivalId ? key === rivalId : key !== user.id;
+    }
+    function limpiarMargenPresencia() {
+      if (presenciaTimerRef.current) { clearTimeout(presenciaTimerRef.current); presenciaTimerRef.current = null; }
+    }
+    // El rival (re)apareció: queda visto y presente, y se cancela el corte que estaba por vencer
+    function marcarRivalPresente() {
+      rivalPresenteRef.current = true;
+      rivalVistoRef.current = true;
+      limpiarMargenPresencia();
+    }
+    function actualizarPresenciaDesdeEstado(ch) {
+      const estado = ch.presenceState();
+      const presente = Object.entries(estado).some(([key, metas]) => esClaveRival(key) && metas.length > 0);
+      presenciaListaRef.current = true;
+      if (presente) marcarRivalPresente(); else rivalPresenteRef.current = false;
+    }
+    // Venció el margen de 5 s sin que el rival volviera: según el estado de la revancha, corto la espera o cierro el cartel
+    function alVencerMargenPresencia() {
+      presenciaTimerRef.current = null;
+      if (rivalPresenteRef.current) return;
+      if (revanchaEstadoRef.current === "esperando_rival") {
+        cortarRevanchaPorRivalAusente();
+      } else if (revanchaEstadoRef.current === "rival_pide") {
+        // "cancelada" cierra el cartel (el cartel es solo para "rival_pide") y deja el mensaje visible 4 s en la pantalla de resultado
+        setRevanchaMensaje("Tu rival ya salió de la partida");
+        setRevanchaEstado("cancelada");
+        setTimeout(() => setRevanchaEstado(prev => prev === "cancelada" ? null : prev), 4000);
+      }
+    }
+    // El rival se fue (y no volvió en el margen) mientras espero su respuesta a la revancha: corto la espera (salvo que ya esté "conectando")
+    async function cortarRevanchaPorRivalAusente() {
+      if (revanchaEstadoRef.current !== "esperando_rival" || revanchaConectandoRef.current || revanchaEntradaRef.current) return;
+      // Si justo aceptó y se fue, la partida de revancha ya existe (el servidor la crea antes del aviso): entro en vez de cortar
+      const { data } = await supabase.from("partidas").select("codigo").eq("revancha_de", codigo).maybeSingle();
+      if (data?.codigo) { entrarRevanchaRef.current?.(data.codigo); return; }
+      if (revanchaEstadoRef.current !== "esperando_rival" || revanchaConectandoRef.current || revanchaEntradaRef.current) return;
+      if (revanchaTimerRef.current) clearInterval(revanchaTimerRef.current);
+      setRevanchaMensaje("Tu rival ya salió de la partida");
+      setRevanchaEstado("cancelada");
+      setTimeout(() => setRevanchaEstado(prev => prev === "cancelada" ? null : prev), 4000);
+    }
+
     function crearCanal() {
+      // Canal nuevo: todavía no sé nada de la presencia del rival (la solicitud de revancha falla abierto hasta el primer sync)
+      rivalPresenteRef.current = false;
+      presenciaListaRef.current = false;
+      rivalVistoRef.current = false;
+      if (presenciaTimerRef.current) { clearTimeout(presenciaTimerRef.current); presenciaTimerRef.current = null; }
       // Silenciar el canal que se reemplaza ANTES de removerlo (el nuevo token deja viejo al anterior),
       // para que su CLOSED no programe otro reintento ni toque el canal nuevo.
       const token = {};
       canalVigenteRef.current = token;
       if (reconexionCanalTimerRef.current) { clearTimeout(reconexionCanalTimerRef.current); reconexionCanalTimerRef.current = null; }
       if (channelRef.current) supabase.removeChannel(channelRef.current);
-      const ch = supabase.channel(`partida-${codigo}`)
+      const ch = supabase.channel(`partida-${codigo}`, { config: { presence: { key: user.id } } })
         .on("postgres_changes", { event: "*", schema: "public", table: "partidas", filter: `codigo=eq.${codigo}` },
           (payload) => { setPartida(payload.new); procesarCambio(payload.new); }
         )
+        .on("presence", { event: "sync" }, () => { actualizarPresenciaDesdeEstado(ch); })
+        .on("presence", { event: "join" }, ({ key }) => { if (esClaveRival(key)) marcarRivalPresente(); })
+        .on("presence", { event: "leave" }, ({ key, currentPresences }) => {
+          if (!esClaveRival(key) || (currentPresences && currentPresences.length > 0)) return; // sigue con otra pestaña en el canal
+          rivalPresenteRef.current = false;
+          // Margen de 5 s: si estoy esperando la respuesta (o me pidieron revancha) y el rival no vuelve, recién ahí corto
+          if (revanchaEstadoRef.current === "esperando_rival" || revanchaEstadoRef.current === "rival_pide") {
+            limpiarMargenPresencia();
+            presenciaTimerRef.current = setTimeout(alVencerMargenPresencia, 5000);
+          }
+        })
         .on("broadcast", { event: "revancha_request" }, () => {
           setRevanchaEstado("rival_pide");
         })
@@ -471,9 +544,10 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
         })
         .subscribe((status) => {
           if (canalVigenteRef.current !== token) return;
-          if (status === "SUBSCRIBED") { intentosCanal = 0; return; }
+          if (status === "SUBSCRIBED") { intentosCanal = 0; ch.track({ en: true }); return; }
           if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
             console.warn("[Realtime] Canal caído:", status);
+            presenciaListaRef.current = false; // canal caído: no sé si el rival está, la solicitud de revancha no se bloquea
             if (reconexionCanalTimerRef.current) return; // ya hay un reintento programado
             reconexionCanalTimerRef.current = setTimeout(() => {
               reconexionCanalTimerRef.current = null;
@@ -491,6 +565,10 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       canalVigenteRef.current = null; // silencia el canal antes de removerlo
       if (reconexionCanalTimerRef.current) { clearTimeout(reconexionCanalTimerRef.current); reconexionCanalTimerRef.current = null; }
       if (channelRef.current) { supabase.removeChannel(channelRef.current); channelRef.current = null; }
+      rivalPresenteRef.current = false;
+      presenciaListaRef.current = false;
+      rivalVistoRef.current = false;
+      if (presenciaTimerRef.current) { clearTimeout(presenciaTimerRef.current); presenciaTimerRef.current = null; }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [codigo, soyJugador1]);
@@ -1332,6 +1410,14 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
   /* ─── revancha ─── */
   async function solicitarRevancha() {
     if (!channelRef.current || pidiendoRevanchaRef.current) return;
+    // Solo bloqueo si el rival ya estuvo en el canal y ahora no está (si nunca lo vi, puede tener una versión sin presencia: dejo pasar;
+    // si todavía no hubo sync o el canal está caído, también)
+    if (presenciaListaRef.current && rivalVistoRef.current && !rivalPresenteRef.current) {
+      setRevanchaMensaje("Tu rival ya salió de la partida");
+      setRevanchaEstado("cancelada");
+      setTimeout(() => setRevanchaEstado(null), 4000);
+      return;
+    }
     pidiendoRevanchaRef.current = true;
     const { error: errPedir } = await supabase.rpc("pedir_revancha", { p_codigo: codigo });
     pidiendoRevanchaRef.current = false;
@@ -1423,6 +1509,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       setResultadoPartida(null);
       setRevanchaEstado(null);
       setCartaSeleccionada(null);
+      setJugadasLog(prev => [...prev.slice(-59), { id: Date.now() + Math.random(), texto: "Comienza la revancha" }]);
       setPartida(data);
       setSoyJugador1(true);
       setMiMano(JSON.parse(data.mano_jugador1));
@@ -1464,6 +1551,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     setResultadoPartida(null);
     setRevanchaEstado(null);
     setCartaSeleccionada(null);
+    setJugadasLog(prev => [...prev.slice(-59), { id: Date.now() + Math.random(), texto: "Comienza la revancha" }]);
     setPartida(nuevaPartida);
     setSoyJugador1(false);
     setMiMano(JSON.parse(nuevaPartida.mano_jugador2));
