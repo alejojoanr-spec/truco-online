@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { resolverGanadorMano, calcularFalta } from "./trucoReglas";
+import { resolverGanadorMano, calcularFalta, valorTruco, resolverEnvido } from "./trucoReglas";
 import { supabase } from "./supabase";
 import { esperaReintento } from "./reintentos";
 import { avatarSrc } from "./avatares";
@@ -113,40 +113,6 @@ function mezclar(arr) {
   }
   return a;
 }
-
-function valorTruco(c) {
-  if (c.num === 1  && c.palo === 'espada') return 13;
-  if (c.num === 1  && c.palo === 'basto')  return 12;
-  if (c.num === 7  && c.palo === 'espada') return 11;
-  if (c.num === 7  && c.palo === 'oro')    return 10;
-  if (c.num === 3)  return 9;
-  if (c.num === 2)  return 8;
-  if (c.num === 1)  return 7;  // copa u oro
-  if (c.num === 12) return 6;
-  if (c.num === 11) return 5;
-  if (c.num === 10) return 4;
-  if (c.num === 7)  return 3;  // basto o copa
-  if (c.num === 6)  return 2;
-  if (c.num === 5)  return 1;
-  return 0; // 4
-}
-
-function valorEnvido(mano) {
-  const g = {};
-  for (const c of mano) {
-    const v = c.num <= 7 ? c.num : 0;
-    (g[c.palo] = g[c.palo] || []).push(v);
-  }
-  let max = 0;
-  for (const nums of Object.values(g)) {
-    const s = [...nums].sort((a, b) => b - a);
-    const v = s.length >= 2 ? s[0] + s[1] + 20 : s[0];
-    if (v > max) max = v;
-  }
-  return max;
-}
-
-
 
 const NOMBRES_RONDA = { cuartos: "Cuartos de final", semifinal: "Semifinal", final: "Final" };
 
@@ -1132,8 +1098,9 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     // Envido: comparar valores
     const mano1 = JSON.parse(partida.mano_original_j1 || partida.mano_jugador1);
     const mano2 = JSON.parse(partida.mano_original_j2 || partida.mano_jugador2);
-    const v1 = valorEnvido(mano1), v2 = valorEnvido(mano2);
-    const ganadorEnv = v1 > v2 ? partida.jugador1_id : v2 > v1 ? partida.jugador2_id : partida.jugador1_id;
+    const manoEsJ1 = (partida.mano_id || partida.jugador1_id) === partida.jugador1_id; // mismo criterio que jugarCarta: sin mano_id, el mano es j1
+    const { puntosJ1: v1, puntosJ2: v2, ganador: ganadorEnvJ } = resolverEnvido(mano1, mano2, manoEsJ1);
+    const ganadorEnv = ganadorEnvJ === "j1" ? partida.jugador1_id : partida.jugador2_id;
     const miVal = soyJugador1 ? v1 : v2, rivalVal = soyJugador1 ? v2 : v1;
 
     const ptosEnvido = accFresh.si_quiero;
