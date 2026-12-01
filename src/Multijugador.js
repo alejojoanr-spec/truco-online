@@ -981,15 +981,14 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     if (!partida || partida.accion_pendiente || partida.truco_jugado) return;
     if (partida.turno !== user.id) return;
     reproducirVoz('truco');
-    const nuevoEstado = {
-      accion_pendiente: { tipo: 'truco', nivel: 1, cantado_por: user.id, si_quiero: 2, si_no: 1 },
-      truco_jugado: true,
-      turno_inicio: new Date().toISOString(),
-      ultimo_canto: { tag: "truco", por: user.id, ts: Date.now() },
-    };
-    // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-    appendJugadasLog({ ...partida }, nuevoEstado, { userId: user.id });
-    await supabase.from("partidas").update(nuevoEstado).eq("codigo", codigo);
+    // El servidor valida (turno, canto pendiente, truco ya cantado), escribe el canto y el historial
+    const { data, error } = await supabase.rpc("cantar_truco", { p_codigo: codigo });
+    if (error || !data) {
+      console.error("cantarTruco (cantar_truco):", error);
+      refetchPartidaRef.current?.(); // resincroniza con la fila real
+      return;
+    }
+    aplicarFilaPartidaRef.current?.(data);
     addLog("¡Truco!");
   }
 
