@@ -927,6 +927,20 @@ function TabPartidas() {
       const t = formatearEntradaJugadaLog(e, { soyJugador1: true, rivalNombreCorto: nombre2 }) || e.tipo;
       return e.jugador === "j1" ? t.replace(/^Vos/, nombre1) : t;
     }
+    // Resumen del resultado: queda visible aunque la lista esté plegada
+    const marcador = `${nombre1} ${p.puntos1 ?? 0} - ${nombre2} ${p.puntos2 ?? 0}`;
+    let resumen;
+    if (esFinalizada(p)) {
+      const ganador = p.ganador_id === p.jugador1_id ? p.jugador1_nombre : p.jugador2_nombre;
+      const motivo = p.motivo_fin ? (MOTIVO_FIN_LABEL[p.motivo_fin] || p.motivo_fin) : null;
+      resumen = `Ganó ${ganador || "—"} · ${marcador}${motivo ? ` · ${motivo}` : ""}`;
+    } else if (p.estado === "terminada") {
+      resumen = `Terminada sin ganador registrado · ${marcador}`;
+    } else if (esEnJuego(p)) {
+      resumen = `En juego · ${marcador}`;
+    } else {
+      resumen = "Esperando rival";
+    }
     return (
       <div style={{ ...CARD, marginBottom:12 }}>
         <button
@@ -936,6 +950,11 @@ function TabPartidas() {
           <span>Jugadas ({log.length})</span>
           <span>{jugadasAbiertas ? "▾" : "▸"}</span>
         </button>
+        {resumen && (
+          <div style={{ marginTop:8, fontSize:12, color:"#e2f5e9", whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>
+            {resumen}
+          </div>
+        )}
         {jugadasAbiertas && (
           log.length === 0 ? (
             <div style={{ textAlign:"center", color:"#6b7280", padding:12, fontSize:12 }}>Sin jugadas registradas</div>
