@@ -995,25 +995,17 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
   async function subirTruco() {
     const acc = partida?.accion_pendiente;
     if (!acc || acc.tipo !== 'truco' || acc.cantado_por === user.id || acc.nivel >= 3) return;
-    const { data: freshPartida, error: errFresh } = await supabase
-      .from("partidas")
-      .select("accion_pendiente, jugadas_log") // DEBUG TEMPORAL — PERSISTENCIA: agregar jugadas_log al select
-      .eq("codigo", codigo)
-      .single();
-    if (errFresh || !freshPartida?.accion_pendiente) { console.error("subirTruco fetch fresco:", errFresh); return; }
-    const accFresh = freshPartida.accion_pendiente;
-    if (accFresh.tipo !== 'truco' || accFresh.cantado_por === user.id || accFresh.nivel >= 3) return;
-    const nuevoNivel = accFresh.nivel + 1;
+    const nuevoNivel = acc.nivel + 1; // solo para el sonido y el log local; el nivel real lo calcula el servidor
     const labels = { 2: 'Retruco', 3: 'Vale cuatro' };
     reproducirVoz(nuevoNivel === 2 ? 'retruco' : 'vale_cuatro');
-    const nuevoEstado = {
-      accion_pendiente: { tipo: 'truco', nivel: nuevoNivel, cantado_por: user.id, si_quiero: nuevoNivel + 1, si_no: nuevoNivel },
-      turno_inicio: new Date().toISOString(),
-      ultimo_canto: { tag: nuevoNivel === 2 ? "retruco" : "vale_cuatro", por: user.id, ts: Date.now() },
-    };
-    // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-    appendJugadasLog({ ...partida, ...freshPartida }, nuevoEstado, { userId: user.id });
-    await supabase.from("partidas").update(nuevoEstado).eq("codigo", codigo);
+    // El servidor valida el canto pendiente y el nivel, escribe el canto y el historial
+    const { data, error } = await supabase.rpc("subir_truco", { p_codigo: codigo });
+    if (error || !data) {
+      console.error("subirTruco (subir_truco):", error);
+      refetchPartidaRef.current?.(); // resincroniza con la fila real
+      return;
+    }
+    aplicarFilaPartidaRef.current?.(data);
     addLog(`¡${labels[nuevoNivel]}!`);
   }
 
@@ -1023,28 +1015,19 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     if (!partida || partida.accion_pendiente) return;
     if (partida.turno !== user.id) return;
     if (partida.truco_derecho_de !== user.id) return;
-    const { data: freshPartida, error: errFresh } = await supabase
-      .from("partidas")
-      .select("accion_pendiente, turno, truco_derecho_de, truco_nivel, jugadas_log") // DEBUG TEMPORAL — PERSISTENCIA: agregar jugadas_log al select
-      .eq("codigo", codigo)
-      .single();
-    if (errFresh || !freshPartida) { console.error("escalarTrucoDiferido fetch fresco:", errFresh); return; }
-    if (freshPartida.accion_pendiente) return;
-    if (freshPartida.turno !== user.id) return;
-    if (freshPartida.truco_derecho_de !== user.id) return;
-    const nivelActual = freshPartida.truco_nivel || 0;
+    const nivelActual = partida.truco_nivel || 0;
     if (nivelActual >= 3) return;
-    const nuevoNivel = nivelActual + 1;
+    const nuevoNivel = nivelActual + 1; // solo para el sonido y el log local; el nivel real lo calcula el servidor
     const labels = { 2: 'Retruco', 3: 'Vale cuatro' };
     reproducirVoz(nuevoNivel === 2 ? 'retruco' : 'vale_cuatro');
-    const nuevoEstado = {
-      accion_pendiente: { tipo: 'truco', nivel: nuevoNivel, cantado_por: user.id, si_quiero: nuevoNivel + 1, si_no: nuevoNivel },
-      turno_inicio: new Date().toISOString(),
-      ultimo_canto: { tag: nuevoNivel === 2 ? "retruco" : "vale_cuatro", por: user.id, ts: Date.now() },
-    };
-    // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-    appendJugadasLog({ ...partida, ...freshPartida }, nuevoEstado, { userId: user.id });
-    await supabase.from("partidas").update(nuevoEstado).eq("codigo", codigo);
+    // El servidor valida turno, derecho y nivel, escribe el canto y el historial
+    const { data, error } = await supabase.rpc("subir_truco", { p_codigo: codigo });
+    if (error || !data) {
+      console.error("escalarTrucoDiferido (subir_truco):", error);
+      refetchPartidaRef.current?.(); // resincroniza con la fila real
+      return;
+    }
+    aplicarFilaPartidaRef.current?.(data);
     addLog(`¡${labels[nuevoNivel]}!`);
   }
 
