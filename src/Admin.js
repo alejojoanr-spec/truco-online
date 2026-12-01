@@ -628,6 +628,22 @@ function TabPartidas() {
   const [cargandoMovs, setCargandoMovs] = useState(false);
   const [revanchaHija, setRevanchaHija] = useState(null); // código de la partida que tuvo esta como origen de revancha
   const [jugadasAbiertas, setJugadasAbiertas] = useState(false);
+  const [rankingSumado, setRankingSumado] = useState(null); // filas de ranking_partidas_sumadas de la partida abierta (null = sin dato)
+
+  // Puntos de ranking que sumó el ganador: una sola consulta por partida finalizada abierta
+  useEffect(() => {
+    setRankingSumado(null);
+    const p = partidaSel;
+    if (!p?.codigo || p.eliminada || !p.ganador_id) return;
+    let vivo = true;
+    supabase.from("ranking_partidas_sumadas").select("user_id, incremento").eq("partida_codigo", p.codigo)
+      .then(({ data, error }) => {
+        if (!vivo) return;
+        if (error) { console.error("[Admin] ranking_partidas_sumadas error:", error.message, error.code); return; }
+        setRankingSumado(data || []);
+      });
+    return () => { vivo = false; };
+  }, [partidaSel?.codigo]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Al abrir el detalle: movimientos de plata de la partida y su eventual revancha
   useEffect(() => {
@@ -933,7 +949,16 @@ function TabPartidas() {
     if (esFinalizada(p)) {
       const ganador = p.ganador_id === p.jugador1_id ? p.jugador1_nombre : p.jugador2_nombre;
       const motivo = p.motivo_fin ? (MOTIVO_FIN_LABEL[p.motivo_fin] || p.motivo_fin) : null;
-      resumen = `Ganó ${ganador || "—"} · ${marcador}${motivo ? ` · ${motivo}` : ""}`;
+      let ranking = "";
+      if (rankingSumado) {
+        ranking = rankingSumado.length === 0
+          ? " · Ranking: no sumó"
+          : " · Ranking: " + rankingSumado.map(r => {
+              const quien = r.user_id === p.jugador1_id ? p.jugador1_nombre : r.user_id === p.jugador2_id ? p.jugador2_nombre : null;
+              return `+${r.incremento} para ${quien || "—"}`;
+            }).join(", ");
+      }
+      resumen = `Ganó ${ganador || "—"} · ${marcador}${motivo ? ` · ${motivo}` : ""}${ranking}`;
     } else if (p.estado === "terminada") {
       resumen = `Terminada sin ganador registrado · ${marcador}`;
     } else if (esEnJuego(p)) {
@@ -951,7 +976,7 @@ function TabPartidas() {
           <span>{jugadasAbiertas ? "▾" : "▸"}</span>
         </button>
         {resumen && (
-          <div style={{ marginTop:8, fontSize:12, color:"#e2f5e9", whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>
+          <div style={{ marginTop:8, fontSize:12, color:"#e2f5e9" }}>
             {resumen}
           </div>
         )}
