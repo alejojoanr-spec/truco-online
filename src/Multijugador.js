@@ -1216,76 +1216,23 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     if (partidaRef.current?.estado !== 'jugando') return;
     irseAlMazoEjecutandoRef.current = true;
     setIrseAlMazoBloqueado(true);
-    const { data: freshPartida, error: errFresh } = await supabase
-      .from("partidas")
-      .select("estado, puntos_mano, envido_jugado, mesa, truco_nivel, puntos1, puntos2, jugadas_log") // DEBUG TEMPORAL — PERSISTENCIA: agregar jugadas_log al select
-      .eq("codigo", codigo)
-      .single();
-    if (errFresh) { console.error("irseAlMazo fetch fresco:", errFresh); irseAlMazoEjecutandoRef.current = false; setIrseAlMazoBloqueado(false); return; }
-    if (freshPartida?.estado !== 'jugando') { irseAlMazoEjecutandoRef.current = false; setIrseAlMazoBloqueado(false); return; }
-    const motivoFin = origen === "timeout" ? "timeout" : "abandono";
-    const debiaJugadaId = origen === "timeout" ? partida.turno : null;
-    const puntosObj = partida.puntos || 15;
-    const rivalId = user.id === partida.jugador1_id ? partida.jugador2_id : partida.jugador1_id;
-    const rivalEsJ1 = rivalId === partida.jugador1_id;
-    const mesaLen = JSON.parse(freshPartida.mesa || "[]").length;
-    const envidoVivo = !freshPartida.envido_jugado && mesaLen < 2;
-    const puntoEnvido = envidoVivo ? 1 : 0;
-    const ptsParaRival = (freshPartida.puntos_mano || 1) + puntoEnvido;
-    const np1 = (freshPartida.puntos1 || 0) + (rivalEsJ1 ? ptsParaRival : 0);
-    const np2 = (freshPartida.puntos2 || 0) + (!rivalEsJ1 ? ptsParaRival : 0);
-    addLog(`Te fuiste al mazo. Rival suma ${ptsParaRival} pt${ptsParaRival > 1 ? 's' : ''}${puntoEnvido ? ' (incl. envido)' : ''}.`);
-    reproducirVoz('me_voy_al_mazo');
-    const gameOver = np1 >= puntosObj || np2 >= puntosObj;
-    const ganadorId = np1 >= puntosObj ? partida.jugador1_id : partida.jugador2_id;
-    if (gameOver) {
-      const updateGameOver = {
-        accion_pendiente: null, puntos1: np1, puntos2: np2,
-        puntos_mano: 1, ganador_id: ganadorId, estado: "terminada",
-        finalizado_en: new Date().toISOString(), motivo_fin: motivoFin, debia_jugada_id: debiaJugadaId,
-        ultimo_canto: { tag: "me_voy_al_mazo", por: user.id, ts: Date.now() },
-      };
-      // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-      appendJugadasLog({ ...partida, ...freshPartida }, updateGameOver, { userId: user.id });
-      const { error } = await supabase.from("partidas").update(updateGameOver).eq("codigo", codigo);
-      if (error) console.error("irseAlMazo gameOver:", error);
+    // Puntos antes de la jugada (estado local), solo para el texto del log
+    const puntosAntes = (partida.puntos1 || 0) + (partida.puntos2 || 0);
+    // El servidor valida, calcula los puntos del rival (incluido el envido vivo), reparte la mano nueva o cierra la partida y escribe el historial
+    const { data, error } = await supabase.rpc("irse_al_mazo", { p_codigo: codigo, p_origen: origen });
+    if (error || !data) {
+      console.error("irseAlMazo (irse_al_mazo):", error);
+      refetchPartidaRef.current?.(); // resincroniza con la fila real
       irseAlMazoEjecutandoRef.current = false;
       setIrseAlMazoBloqueado(false);
-    } else {
-      // Paso 1: publicar puntaje — la suscripción lo muestra en ambos clientes
-      setResolviendoMano(true);
-      const paso1 = {
-        accion_pendiente: null, puntos1: np1, puntos2: np2, puntos_mano: 1,
-        envido_jugado: false, truco_jugado: false,
-        truco_nivel: null, truco_derecho_de: null, truco_en_pausa: null,
-        envido_resultado: null,
-        turno: user.id,
-        ultimo_canto: { tag: "me_voy_al_mazo", por: user.id, ts: Date.now() },
-      };
-      // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-      appendJugadasLog({ ...partida, ...freshPartida }, paso1, { userId: user.id });
-      const { error: err1 } = await supabase.from("partidas").update(paso1).eq("codigo", codigo);
-      if (err1) { console.error("irseAlMazo paso1:", err1); setResolviendoMano(false); irseAlMazoEjecutandoRef.current = false; setIrseAlMazoBloqueado(false); return; }
-      // Paso 2: tras la misma pausa que jugarCarta, repartir nueva mano
-      await new Promise(resolve => setTimeout(resolve, 1500));
-      const nuevoMazo = mezclar(MAZO);
-      const manoActual = partida.mano_id || partida.jugador1_id;
-      const siguienteMano = manoActual === partida.jugador1_id ? partida.jugador2_id : partida.jugador1_id;
-      const { error: err2 } = await supabase.from("partidas").update({
-        mesa: JSON.stringify([]),
-        mano_jugador1: JSON.stringify(nuevoMazo.slice(0, 3)),
-        mano_jugador2: JSON.stringify(nuevoMazo.slice(3, 6)),
-        mano_original_j1: JSON.stringify(nuevoMazo.slice(0, 3)),
-        mano_original_j2: JSON.stringify(nuevoMazo.slice(3, 6)),
-        turno: siguienteMano,
-        mano_id: siguienteMano,
-        turno_inicio: new Date().toISOString(),
-      }).eq("codigo", codigo);
-      if (err2) console.error("irseAlMazo paso2:", err2);
-      setResolviendoMano(false);
-      irseAlMazoEjecutandoRef.current = false;
-      setIrseAlMazoBloqueado(false);
+      return;
     }
+    aplicarFilaPartidaRef.current?.(data);
+    reproducirVoz('me_voy_al_mazo');
+    const ptsParaRival = ((data.puntos1 || 0) + (data.puntos2 || 0)) - puntosAntes;
+    addLog(`Te fuiste al mazo. Rival suma ${ptsParaRival} pt${ptsParaRival > 1 ? 's' : ''}.`);
+    irseAlMazoEjecutandoRef.current = false;
+    setIrseAlMazoBloqueado(false);
   }
 
   irseAlMazoRef.current = irseAlMazo;
