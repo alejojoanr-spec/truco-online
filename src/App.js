@@ -1199,6 +1199,7 @@ export default function App() {
   const [cargando, setCargando] = useState(true);
   const [splashSaliendo, setSplashSaliendo] = useState(false);
   const [splashOculto, setSplashOculto] = useState(false);
+  const [cargaLenta, setCargaLenta] = useState(false);
   const [codigoRejoin, setCodigoRejoin] = useState(null);
   const [claveMulti, setClaveMulti] = useState(0);
   const [mostrarBannerHorario, setMostrarBannerHorario] = useState(false);
@@ -1228,6 +1229,13 @@ export default function App() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cargando]);
 
+  // Si la pantalla de carga dura más de 8 s, se ofrece reintentar
+  useEffect(() => {
+    if (!cargando) { setCargaLenta(false); return; }
+    const t = setTimeout(() => setCargaLenta(true), 8000);
+    return () => clearTimeout(t);
+  }, [cargando]);
+
   useEffect(() => {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_e, session) => {
       const u = session?.user ?? null;
@@ -1235,6 +1243,12 @@ export default function App() {
       if (u) {
         cargarPerfil(u);
       } else {
+        // Sin sesión y con un #access_token que no se pudo procesar: se limpia la dirección para que no se reintente
+        try {
+          if (window.location.hash.includes("access_token")) {
+            window.history.replaceState(null, "", window.location.pathname + window.location.search);
+          }
+        } catch {}
         setPerfil(null);
         setNecesitaNombre(false);
         setNecesitaAvatar(false);
@@ -1513,6 +1527,22 @@ export default function App() {
             }} />
           ))}
         </div>
+        {cargaLenta && (
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 14, animation: "splashFadeIn 0.6s ease-out both" }}>
+            <div style={{ fontFamily: "'Lato', sans-serif", fontSize: 14, color: "#9ca3af" }}>
+              Está tardando más de lo normal...
+            </div>
+            <button
+              onClick={() => {
+                try { window.history.replaceState(null, "", window.location.pathname + window.location.search); } catch {}
+                window.location.reload();
+              }}
+              style={{ padding: "11px 28px", borderRadius: 10, cursor: "pointer", background: "rgba(255,255,255,0.05)", border: "1px solid #2d6a4f", color: "#4ade80", fontFamily: "'Lato', sans-serif", fontSize: 14, fontWeight: 700 }}
+            >
+              Reintentar
+            </button>
+          </div>
+        )}
       </div>
     </>
   );
