@@ -1142,38 +1142,14 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     reproducirVoz('quiero');
 
     if (acc.tipo === 'truco') {
-      const { data: freshPartida, error: errFresh } = await supabase
-        .from("partidas")
-        .select("accion_pendiente, jugadas_log") // DEBUG TEMPORAL — PERSISTENCIA: agregar jugadas_log al select
-        .eq("codigo", codigo)
-        .single();
-      if (errFresh || !freshPartida?.accion_pendiente) {
-        console.error("quiero truco fetch fresco:", errFresh);
-        respuestaCantoEjecutandoRef.current = false;
-        setRespuestaCantoBloqueada(false);
-        return;
-      }
-      const accFresh = freshPartida.accion_pendiente;
-      if (accFresh.cantado_por === user.id) {
-        respuestaCantoEjecutandoRef.current = false;
-        setRespuestaCantoBloqueada(false);
-        return;
-      }
-      const updateTruco = {
-        accion_pendiente: null,
-        puntos_mano: accFresh.si_quiero,
-        truco_nivel: accFresh.nivel,
-        truco_derecho_de: user.id,
-        turno_inicio: new Date().toISOString(),
-        ultimo_canto: { tag: "quiero", por: user.id, ts: Date.now() },
-      };
-      // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-      appendJugadasLog({ ...partida, ...freshPartida }, updateTruco, { userId: user.id });
-      const { error: errQuieroTruco } = await supabase.from("partidas").update(updateTruco).eq("codigo", codigo);
-      if (errQuieroTruco) {
-        console.error("[quiero truco] UPDATE falló:", errQuieroTruco);
+      // El servidor valida el canto pendiente, escribe el quiero y el historial
+      const { data, error } = await supabase.rpc("responder_truco", { p_codigo: codigo, p_quiero: true });
+      if (error || !data) {
+        console.error("quiero truco (responder_truco):", error);
+        refetchPartidaRef.current?.(); // resincroniza con la fila real
       } else {
-        addLog(`Quiero. Mano vale ${accFresh.si_quiero} pt${accFresh.si_quiero > 1 ? 's' : ''}.`);
+        aplicarFilaPartidaRef.current?.(data);
+        addLog(`Quiero. Mano vale ${acc.si_quiero} pt${acc.si_quiero > 1 ? 's' : ''}.`);
       }
       respuestaCantoEjecutandoRef.current = false;
       setRespuestaCantoBloqueada(false);
@@ -1206,7 +1182,6 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     respuestaCantoEjecutandoRef.current = true;
     setRespuestaCantoBloqueada(true);
     reproducirVoz('no_quiero');
-    const puntosObj = partida.puntos || 15;
 
     if (acc.tipo === 'envido') {
       // El servidor valida, suma los puntos, escribe el historial y resuelve el fin de partida
@@ -1222,59 +1197,14 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       return;
     }
 
-    // Truco rechazado: termina la mano
-    const { data: freshPartida, error: errFresh } = await supabase
-      .from("partidas")
-      .select("accion_pendiente, puntos1, puntos2, jugadas_log") // DEBUG TEMPORAL — PERSISTENCIA: agregar jugadas_log al select
-      .eq("codigo", codigo)
-      .single();
-    if (errFresh || !freshPartida?.accion_pendiente) {
-      console.error("noQuiero truco fetch fresco:", errFresh);
-      respuestaCantoEjecutandoRef.current = false;
-      setRespuestaCantoBloqueada(false);
-      return;
-    }
-    const accFresh = freshPartida.accion_pendiente;
-    if (accFresh.cantado_por === user.id) {
-      respuestaCantoEjecutandoRef.current = false;
-      setRespuestaCantoBloqueada(false);
-      return;
-    }
-    const callerEsJ1 = accFresh.cantado_por === partida.jugador1_id;
-    const np1 = (freshPartida.puntos1 || 0) + (callerEsJ1 ? accFresh.si_no : 0);
-    const np2 = (freshPartida.puntos2 || 0) + (!callerEsJ1 ? accFresh.si_no : 0);
-    addLog(`No quiero. El rival suma ${accFresh.si_no} pt${accFresh.si_no > 1 ? 's' : ''}.`);
-    const gameOver = np1 >= puntosObj || np2 >= puntosObj;
-    const ganadorId = np1 >= puntosObj ? partida.jugador1_id : partida.jugador2_id;
-    if (gameOver) {
-      const updateGameOver = { accion_pendiente: null, puntos1: np1, puntos2: np2, puntos_mano: 1, ganador_id: ganadorId, estado: "terminada", finalizado_en: new Date().toISOString(), motivo_fin: "puntaje", debia_jugada_id: null, ultimo_canto: { tag: "no_quiero", por: user.id, ts: Date.now() } };
-      // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-      appendJugadasLog({ ...partida, ...freshPartida }, updateGameOver, { userId: user.id });
-      const { error } = await supabase.from("partidas").update(updateGameOver).eq("codigo", codigo);
-      if (error) console.error("noQuiero truco gameOver:", error);
+    // Truco rechazado: el servidor suma los puntos, resuelve el fin de partida o el redeal y escribe el historial
+    const { data, error } = await supabase.rpc("responder_truco", { p_codigo: codigo, p_quiero: false });
+    if (error || !data) {
+      console.error("noQuiero truco (responder_truco):", error);
+      refetchPartidaRef.current?.(); // resincroniza con la fila real
     } else {
-      const nuevoMazo = mezclar(MAZO);
-      const manoActualNQ = partida.mano_id || partida.jugador1_id;
-      const siguienteManoNQ = manoActualNQ === partida.jugador1_id ? partida.jugador2_id : partida.jugador1_id;
-      const updateRedeal = {
-        accion_pendiente: null, puntos1: np1, puntos2: np2, puntos_mano: 1,
-        envido_jugado: false, truco_jugado: false,
-        truco_nivel: null, truco_derecho_de: null, truco_en_pausa: null,
-        envido_resultado: null,
-        mesa: JSON.stringify([]),
-        mano_jugador1: JSON.stringify(nuevoMazo.slice(0, 3)),
-        mano_jugador2: JSON.stringify(nuevoMazo.slice(3, 6)),
-        mano_original_j1: JSON.stringify(nuevoMazo.slice(0, 3)),
-        mano_original_j2: JSON.stringify(nuevoMazo.slice(3, 6)),
-        turno: siguienteManoNQ,
-        mano_id: siguienteManoNQ,
-        turno_inicio: new Date().toISOString(),
-        ultimo_canto: { tag: "no_quiero", por: user.id, ts: Date.now() },
-      };
-      // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-      appendJugadasLog({ ...partida, ...freshPartida }, updateRedeal, { userId: user.id });
-      const { error } = await supabase.from("partidas").update(updateRedeal).eq("codigo", codigo);
-      if (error) console.error("noQuiero truco:", error);
+      aplicarFilaPartidaRef.current?.(data);
+      addLog(`No quiero. El rival suma ${acc.si_no} pt${acc.si_no > 1 ? "s" : ""}.`);
     }
     respuestaCantoEjecutandoRef.current = false;
     setRespuestaCantoBloqueada(false);
