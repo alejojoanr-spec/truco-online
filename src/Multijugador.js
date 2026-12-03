@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { resolverGanadorMano, calcularFalta, valorTruco } from "./trucoReglas";
+import { resolverGanadorMano, valorTruco } from "./trucoReglas";
 import { supabase } from "./supabase";
 import { esperaReintento } from "./reintentos";
 import { avatarSrc } from "./avatares";
@@ -7,7 +7,7 @@ import { leerConfig } from "./Configuracion";
 import { btnStyle, GLOBO_TEXTOS } from "./GameComponents";
 import { MesaJuego } from "./MesaJuego";
 import { tienePartidaActiva } from "./partidasApi";
-import { derivarEventosPartida, getCantoLabel, LABEL_ENV, textosCortosDeEventos, appendJugadasLog } from "./derivarEventosPartida";
+import { derivarEventosPartida, getCantoLabel, LABEL_ENV, textosCortosDeEventos } from "./derivarEventosPartida";
 import { LogJugadas } from "./LogJugadas";
 
 const _vozQueue = [];
@@ -952,16 +952,9 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       const rivalId = soyJugador1 ? partida.jugador2_id : partida.jugador1_id;
       if (rivalId) {
         pagoProcesadoRef.current = true;
-        const updateAbandono = {
-          ganador_id: rivalId, estado: "terminada", finalizado_en: new Date().toISOString(),
-          motivo_fin: "abandono", debia_jugada_id: null,
-          ultimo_canto: { tag: "salio_de_partida", por: user.id, ts: Date.now() },
-        };
-        // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-        appendJugadasLog({ ...partida }, updateAbandono, { userId: user.id });
-        await supabase.from("partidas")
-          .update(updateAbandono)
-          .eq("codigo", codigo);
+        // El servidor declara ganador al rival, anota el abandono y el historial
+        const { error: errAbandono } = await supabase.rpc("abandonar_partida", { p_codigo: codigo });
+        if (errAbandono) console.error("salirDePartida (abandonar_partida):", errAbandono);
       }
     }
     localStorage.removeItem(`truco_partida_${user.id}`); // solo si efectivamente salgo (no si me quedo porque el rival se unió justo)
@@ -1026,31 +1019,15 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     if (!partida || partida.accion_pendiente || partida.envido_jugado) return;
     if (partida.turno !== user.id) return;
     if (JSON.parse(partida.mesa || "[]").length >= 2) return;
-    const { data: freshPartida, error: errFresh } = await supabase
-      .from("partidas")
-      .select("accion_pendiente, envido_jugado, turno, mesa, puntos1, puntos2, jugadas_log") // DEBUG TEMPORAL — PERSISTENCIA: agregar jugadas_log al select
-      .eq("codigo", codigo)
-      .single();
-    if (errFresh || !freshPartida) { console.error("cantarEnvido fetch fresco:", errFresh); return; }
-    if (freshPartida.accion_pendiente || freshPartida.envido_jugado) return;
-    if (freshPartida.turno !== user.id) return;
-    if (JSON.parse(freshPartida.mesa || "[]").length >= 2) return;
-    const puntosObj = partida.puntos || 15;
-    const falta = calcularFalta(puntosObj, freshPartida.puntos1 || 0, freshPartida.puntos2 || 0);
-    const VALS = { envido: 2, real_envido: 3, falta_envido: falta };
+    // El servidor valida (turno, canto pendiente, envido vivo), calcula los valores y escribe el canto y el historial
+    const { data, error } = await supabase.rpc("cantar_envido", { p_codigo: codigo, p_subtipo: subtipo });
+    if (error || !data) {
+      console.error("cantarEnvido (cantar_envido):", error);
+      refetchPartidaRef.current?.(); // resincroniza con la fila real
+      return;
+    }
+    aplicarFilaPartidaRef.current?.(data);
     reproducirVoz(VOZ_ENV[subtipo] || 'envido');
-    const nuevoEstado = {
-      accion_pendiente: {
-        tipo: 'envido', subtipo, cadena: [subtipo],
-        cantado_por: user.id, si_quiero: VALS[subtipo], si_no: 1,
-      },
-      envido_jugado: true,
-      turno_inicio: new Date().toISOString(),
-      ultimo_canto: { tag: subtipo, por: user.id, ts: Date.now() },
-    };
-    // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-    appendJugadasLog({ ...partida, ...freshPartida }, nuevoEstado, { userId: user.id });
-    await supabase.from("partidas").update(nuevoEstado).eq("codigo", codigo);
     addLog(`¡${LABEL_ENV[subtipo]}!`);
   }
 
@@ -1059,69 +1036,32 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     if (!acc || acc.tipo !== 'truco' || acc.nivel !== 1 || acc.cantado_por === user.id) return;
     if (partida.envido_jugado) return;
     if (JSON.parse(partida.mesa || "[]").length >= 2) return;
-    const { data: freshPartida, error: errFresh } = await supabase
-      .from("partidas")
-      .select("accion_pendiente, envido_jugado, mesa, puntos1, puntos2, jugadas_log") // DEBUG TEMPORAL — PERSISTENCIA: agregar jugadas_log al select
-      .eq("codigo", codigo)
-      .single();
-    if (errFresh || !freshPartida) { console.error("cantarEnvidoSobreTruco fetch fresco:", errFresh); return; }
-    const accFresh = freshPartida.accion_pendiente;
-    if (!accFresh || accFresh.tipo !== 'truco' || accFresh.nivel !== 1 || accFresh.cantado_por === user.id) return;
-    if (freshPartida.envido_jugado) return;
-    if (JSON.parse(freshPartida.mesa || "[]").length >= 2) return;
-    const puntosObj = partida.puntos || 15;
-    const falta = calcularFalta(puntosObj, freshPartida.puntos1 || 0, freshPartida.puntos2 || 0);
-    const VALS = { envido: 2, real_envido: 3, falta_envido: falta };
+    // Mismo RPC: el servidor detecta el truco pendiente y lo deja en truco_en_pausa
+    const { data, error } = await supabase.rpc("cantar_envido", { p_codigo: codigo, p_subtipo: subtipo });
+    if (error || !data) {
+      console.error("cantarEnvidoSobreTruco (cantar_envido):", error);
+      refetchPartidaRef.current?.(); // resincroniza con la fila real
+      return;
+    }
+    aplicarFilaPartidaRef.current?.(data);
     reproducirVoz(VOZ_ENV[subtipo] || 'envido');
-    const nuevoEstado = {
-      truco_en_pausa: accFresh,
-      accion_pendiente: {
-        tipo: 'envido', subtipo, cadena: [subtipo],
-        cantado_por: user.id, si_quiero: VALS[subtipo], si_no: 1,
-      },
-      envido_jugado: true,
-      turno_inicio: new Date().toISOString(),
-      ultimo_canto: { tag: subtipo, por: user.id, ts: Date.now() },
-    };
-    // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-    appendJugadasLog({ ...partida, ...freshPartida }, nuevoEstado, { userId: user.id });
-    await supabase.from("partidas").update(nuevoEstado).eq("codigo", codigo);
     addLog(`¡${LABEL_ENV[subtipo]}! (el Truco queda en pausa)`);
   }
 
   async function escalarEnvido(subtipo) {
     const acc = partida?.accion_pendiente;
     if (!acc || acc.tipo !== 'envido' || acc.cantado_por === user.id) return;
-    const { data: freshPartida, error: errFresh } = await supabase
-      .from("partidas")
-      .select("accion_pendiente, puntos1, puntos2, jugadas_log") // DEBUG TEMPORAL — PERSISTENCIA: agregar jugadas_log al select
-      .eq("codigo", codigo)
-      .single();
-    if (errFresh || !freshPartida?.accion_pendiente) { console.error("escalarEnvido fetch fresco:", errFresh); return; }
-    const accFresh = freshPartida.accion_pendiente;
-    if (accFresh.subtipo === 'falta_envido') return;
-    if (accFresh.subtipo === 'real_envido' && subtipo !== 'falta_envido') return;
-    const vecesEnvido = (accFresh.cadena || []).filter(s => s === 'envido').length;
-    if (subtipo === 'envido' && vecesEnvido >= 2) return;
-    const puntosObj = partida.puntos || 15;
-    const falta = calcularFalta(puntosObj, freshPartida.puntos1 || 0, freshPartida.puntos2 || 0);
-    const VALS = { envido: 2, real_envido: 3, falta_envido: falta };
-    const nuevaCadena = [...(accFresh.cadena || [accFresh.subtipo]), subtipo];
+    // El servidor valida las reglas de escalada, calcula si_quiero, si_no y la falta, y escribe el canto y el historial
+    const { data, error } = await supabase.rpc("escalar_envido", { p_codigo: codigo, p_subtipo: subtipo });
+    if (error || !data) {
+      console.error("escalarEnvido (escalar_envido):", error);
+      refetchPartidaRef.current?.(); // resincroniza con la fila real
+      return;
+    }
+    aplicarFilaPartidaRef.current?.(data);
     reproducirVoz(VOZ_ENV[subtipo] || 'envido');
-    const nuevoEstado = {
-      accion_pendiente: {
-        tipo: 'envido', subtipo, cadena: nuevaCadena,
-        cantado_por: user.id,
-        si_quiero: subtipo === 'falta_envido' ? falta : accFresh.si_quiero + VALS[subtipo],
-        si_no: accFresh.si_quiero,
-      },
-      turno_inicio: new Date().toISOString(),
-      ultimo_canto: { tag: subtipo, por: user.id, ts: Date.now() },
-    };
-    // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-    appendJugadasLog({ ...partida, ...freshPartida }, nuevoEstado, { userId: user.id });
-    await supabase.from("partidas").update(nuevoEstado).eq("codigo", codigo);
-    addLog(`¡${nuevaCadena.map(s => LABEL_ENV[s]).join(' + ')}!`);
+    const cadena = data.accion_pendiente?.cadena || [subtipo];
+    addLog(`¡${cadena.map(s => LABEL_ENV[s]).join(' + ')}!`);
   }
 
   async function quiero() {
@@ -1157,8 +1097,9 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       if (data.estado !== "terminada") {
         // Limpiar envido_resultado después de que ambos clientes alcancen a mostrarlo (2.5s display + margen de red)
         setTimeout(async () => {
-          const { error: errClean } = await supabase.from("partidas").update({ envido_resultado: null }).eq("codigo", codigo);
-          if (errClean) console.error("quiero envido cleanup:", errClean);
+          const { data: dataClean, error: errClean } = await supabase.rpc("limpiar_envido_resultado", { p_codigo: codigo });
+          if (errClean || !dataClean) console.error("quiero envido cleanup (limpiar_envido_resultado):", errClean);
+          else aplicarFilaPartidaRef.current?.(dataClean);
         }, 4000);
       }
     }
