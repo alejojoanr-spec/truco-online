@@ -113,6 +113,26 @@ function mezclar(arr) {
   return a;
 }
 
+// "Mano cerrada" derivada de la fila: la mesa ya tiene las bazas que definen un ganador y la partida sigue en juego.
+// Entre ese momento y el reparto de la mano siguiente (repartir_mano_siguiente) nadie puede jugar ni cantar.
+function manoCerrada(p) {
+  if (!p || p.estado !== "jugando") return false;
+  let mesa;
+  try { mesa = JSON.parse(p.mesa || "[]"); } catch { return false; }
+  if (mesa.length < 2 || mesa.length % 2 !== 0) return false;
+  const j1 = p.jugador1_id;
+  const bazas = [];
+  for (let i = 0; i < mesa.length; i += 2) {
+    const a = mesa[i], b = mesa[i + 1];
+    const va = valorTruco(a.carta), vb = valorTruco(b.carta);
+    if (va > vb) bazas.push(a.jugador === j1 ? "A" : "B");
+    else if (vb > va) bazas.push(b.jugador === j1 ? "A" : "B");
+    else bazas.push("parda");
+  }
+  const manoEs = (p.mano_id || j1) === j1 ? "A" : "B";
+  return resolverGanadorMano(bazas, manoEs) !== null;
+}
+
 const NOMBRES_RONDA = { cuartos: "Cuartos de final", semifinal: "Semifinal", final: "Final" };
 
 export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorneo, onRejoinFallido, codigoInicial, desdeLobby, autoCrear, apuesta, puntos, esTorneo, codigoYaCreado, codigoRejoin }) {
@@ -129,7 +149,6 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
   const [elEnvidoPrimero, setElEnvidoPrimero] = useState(false);
   const [error, setError] = useState("");
   const [copiado, setCopiado] = useState(false);
-  const [resolviendoMano, setResolviendoMano] = useState(false);
   const [mostrarConfirmSalir, setMostrarConfirmSalir] = useState(false);
   const [globoJugadorTexto, setGloboJugadorTexto] = useState(null);
   const [globoRivalTexto, setGloboRivalTexto] = useState(null);
@@ -177,8 +196,10 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
   const respuestaCantoEjecutandoRef = useRef(false); // guard síncrono anti doble-ejecución (quiero/no quiero: click + timeout de 15s vía noQuieroRef)
   const [respuestaCantoBloqueada, setRespuestaCantoBloqueada] = useState(false); // espejo para disabled de Quiero/No quiero
   const ultimoCantoMostradoRef = useRef(null);
-  const resolviendoManoRef = useRef(false);
   const refetchPartidaRef = useRef(null);
+  const cierreManoClaveRef = useRef(null); // clave (codigo|mesa|puntos) del último cierre de mano ya programado para repartir
+  const repartoManoTimerRef = useRef(null);
+  useEffect(() => () => { if (repartoManoTimerRef.current) clearTimeout(repartoManoTimerRef.current); }, []);
   const ultimaClaveRepartoRef = useRef(null); // { codigo, clave } del último reparto ya registrado (para sonar una sola vez por mano nueva)
   const repartirSonidoTimerRef = useRef(null);
   useEffect(() => () => { if (repartirSonidoTimerRef.current) clearTimeout(repartirSonidoTimerRef.current); }, []);
@@ -389,6 +410,24 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     rivalAusenteDesdeRef.current = null;
     setRivalSinConexionDesde(null);
 
+    async function repartirManoSiguiente(cod, intento) {
+      const { data, error } = await supabase.rpc("repartir_mano_siguiente", { p_codigo: cod });
+      if (error || !data) {
+        console.error("repartirManoSiguiente (repartir_mano_siguiente):", error);
+        if (intento < 3) {
+          // "Todavía no" en el primer intento: el servidor pide esperar un poco más; cualquier otro error se reintenta más espaciado
+          const demora = intento === 0 && error?.message?.includes("Todavía no") ? 600 : 2000;
+          repartoManoTimerRef.current = setTimeout(() => repartirManoSiguiente(cod, intento + 1), demora);
+          return;
+        }
+        // Agotados los intentos: se suelta el dedupe para que la próxima fila con la mano aún cerrada vuelva a programar el reparto
+        cierreManoClaveRef.current = null;
+        refetchPartidaRef.current?.();
+        return;
+      }
+      aplicarFilaPartidaRef.current?.(data);
+    }
+
     function procesarCambio(p) {
       if (!p) return;
       // Solo se comparan filas de la misma partida (si el estado local todavía es de otra, no se inventan líneas de log)
@@ -422,6 +461,15 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
         regReparto.clave = claveReparto;
         if (repartirSonidoTimerRef.current) clearTimeout(repartirSonidoTimerRef.current);
         repartirSonidoTimerRef.current = setTimeout(reproducirSonidoRepartir, 400);
+      }
+      // Mano cerrada: se programa UN reparto por cierre (la pausa de 1,6 s deja ver la mesa). Lo piden los dos jugadores y el servidor es idempotente.
+      if (manoCerrada(p)) {
+        const claveCierre = `${p.codigo}|${p.mesa}|${p.puntos1}|${p.puntos2}`;
+        if (cierreManoClaveRef.current !== claveCierre) {
+          cierreManoClaveRef.current = claveCierre;
+          if (repartoManoTimerRef.current) clearTimeout(repartoManoTimerRef.current);
+          repartoManoTimerRef.current = setTimeout(() => repartirManoSiguiente(p.codigo, 0), 1600);
+        }
       }
       if (p.mano_jugador1) {
         const mano1 = JSON.parse(p.mano_jugador1);
@@ -630,7 +678,8 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [codigo, soyJugador1]);
 
-  useEffect(() => { resolviendoManoRef.current = resolviendoMano; }, [resolviendoMano]);
+  // Mano cerrada (derivada de la fila): mientras dura, no se juega, no se canta y el reloj de 15 s no actúa
+  const manoCerradaAhora = manoCerrada(partida);
 
   useEffect(() => {
     setElEnvidoPrimero(false);
@@ -641,7 +690,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     if (displayTimerIntervalRef.current) clearInterval(displayTimerIntervalRef.current);
     const acc = partida?.accion_pendiente;
     const cantoPendienteParaMi = acc && acc.cantado_por !== user.id;
-    const activo = partida?.estado === 'jugando' && (cantoPendienteParaMi || (!acc && partida?.turno_inicio)) && !resolviendoMano;
+    const activo = partida?.estado === 'jugando' && (cantoPendienteParaMi || (!acc && partida?.turno_inicio)) && !manoCerradaAhora;
     if (!activo) { setDisplayTimer(null); return; }
     function tick() {
       const p = partidaRef.current;
@@ -654,7 +703,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
       const elapsed = (Date.now() - new Date(p.turno_inicio).getTime()) / 1000;
       const remaining = Math.max(0, 15 - Math.floor(elapsed));
       setDisplayTimer(remaining);
-      if (remaining <= 0) {
+      if (remaining <= 0 && !manoCerrada(p)) {
         const pAcc = p.accion_pendiente;
         if (pAcc && pAcc.cantado_por !== user.id) {
           if (timerAutoFiredRef.current !== p.turno_inicio) {
@@ -675,7 +724,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     displayTimerIntervalRef.current = setInterval(tick, 1000);
     return () => clearInterval(displayTimerIntervalRef.current);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [partida?.turno, partida?.turno_inicio, partida?.accion_pendiente?.cantado_por, partida?.estado, resolviendoMano]);
+  }, [partida?.turno, partida?.turno_inicio, partida?.accion_pendiente?.cantado_por, partida?.estado, manoCerradaAhora]);
 
   // Anti-injusticia: al volver a primer plano, re-verificar contra Supabase antes de auto-actuar
   useEffect(() => {
@@ -683,7 +732,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     function onVisible() {
       if (document.hidden) return;
       const p = partidaRef.current;
-      if (!p || p.estado !== 'jugando' || p.turno !== user.id || p.accion_pendiente || !p.turno_inicio || resolviendoManoRef.current) return;
+      if (!p || p.estado !== 'jugando' || p.turno !== user.id || p.accion_pendiente || !p.turno_inicio || manoCerrada(p)) return;
       const elapsed = (Date.now() - new Date(p.turno_inicio).getTime()) / 1000;
       if (elapsed >= 15 && timerAutoFiredRef.current !== p.turno_inicio) {
         supabase.from("partidas").select("estado, turno, turno_inicio").eq("codigo", codigo).single()
@@ -835,17 +884,17 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
 
   async function jugarCarta(idx) {
     if (!partida) return;
-    if (resolviendoMano) return;
+    if (manoCerrada(partida)) return;
     if (partida.accion_pendiente) { setCartaSeleccionada(null); return; }
     if (partida.turno !== user.id) { addLog("No es tu turno"); return; }
     if (cartaSeleccionada !== idx) { setCartaSeleccionada(idx); return; }
 
     const carta = miMano[idx];
-    const mesaActual = JSON.parse(partida.mesa || "[]");
-    const nuevaMesa = [...mesaActual, { carta, jugador: user.id }];
-    const rivalId = soyJugador1 ? partida.jugador2_id : partida.jugador1_id;
+    const manoAntes = miMano;
+    const mesaAntesLen = JSON.parse(partida.mesa || "[]").length;
+    const puntos1Antes = partida.puntos1 || 0;
+    const puntos2Antes = partida.puntos2 || 0;
     const nuevaMiMano = miMano.filter((_, i) => i !== idx);
-    const manoField = soyJugador1 ? 'mano_jugador1' : 'mano_jugador2';
 
     // Optimistic update: remove played card immediately
     setMiMano(nuevaMiMano);
@@ -853,104 +902,35 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
     reproducirSonidoCarta();
     addLog(`Jugaste: ${carta.num} de ${carta.palo}`);
 
-    let updateData = {
-      mesa: JSON.stringify(nuevaMesa),
-      turno: rivalId,
-      [manoField]: JSON.stringify(nuevaMiMano),
-      turno_inicio: new Date().toISOString(),
-    };
+    // El servidor valida (turno, canto pendiente, carta en la mano), resuelve la baza y la mano y suma los puntos
+    const { data, error } = await supabase.rpc("jugar_carta", { p_codigo: codigo, p_num: carta.num, p_palo: carta.palo });
+    if (error || !data) {
+      console.error("jugarCarta (jugar_carta):", error);
+      setMiMano(manoAntes);
+      setCartaSeleccionada(idx);
+      refetchPartidaRef.current?.(); // resincroniza con la fila real
+      return;
+    }
+    aplicarFilaPartidaRef.current?.(data);
 
-    // When both players have played in this round, resolve it
-    if (nuevaMesa.length % 2 === 0) {
-      const nRondas = nuevaMesa.length / 2;
-      const cardA = nuevaMesa[nuevaMesa.length - 2];
-      const cardB = nuevaMesa[nuevaMesa.length - 1];
+    // Logs locales a partir de la fila devuelta (mismo texto que antes)
+    const mesaNueva = JSON.parse(data.mesa || "[]");
+    if (mesaNueva.length === mesaAntesLen + 1 && mesaNueva.length % 2 === 0) {
+      const cardA = mesaNueva[mesaNueva.length - 2], cardB = mesaNueva[mesaNueva.length - 1];
       const vA = valorTruco(cardA.carta), vB = valorTruco(cardB.carta);
       const ganadorRonda = vA > vB ? cardA.jugador : vB > vA ? cardB.jugador : null;
-
       addLog(ganadorRonda
-        ? `Ronda ${nRondas}: ganó ${ganadorRonda === user.id ? 'vos' : 'el rival'}`
-        : `Ronda ${nRondas}: empate`
+        ? `Ronda ${mesaNueva.length / 2}: ganó ${ganadorRonda === user.id ? 'vos' : 'el rival'}`
+        : `Ronda ${mesaNueva.length / 2}: empate`
       );
-
-      // Build bazas array for resolverGanadorMano (A=jugador1, B=jugador2)
-      const j1 = partida.jugador1_id, j2 = partida.jugador2_id;
-      const bazas = [];
-      for (let i = 0; i < nuevaMesa.length; i += 2) {
-        const a = nuevaMesa[i], b = nuevaMesa[i + 1];
-        const va = valorTruco(a.carta), vb = valorTruco(b.carta);
-        if (va > vb) bazas.push(a.jugador === j1 ? "A" : "B");
-        else if (vb > va) bazas.push(b.jugador === j1 ? "A" : "B");
-        else bazas.push("parda");
-      }
-      const manoEs = (partida.mano_id || j1) === j1 ? "A" : "B";
-      const res = resolverGanadorMano(bazas, manoEs);
-      const ganadorMano = res === "A" ? j1 : res === "B" ? j2 : null;
-
-      if (ganadorMano) {
-        const { data: freshMano, error: errFreshMano } = await supabase
-          .from("partidas")
-          .select("puntos_mano, puntos1, puntos2, jugadas_log") // DEBUG TEMPORAL — PERSISTENCIA: agregar jugadas_log al select
-          .eq("codigo", codigo)
-          .single();
-        if (errFreshMano || !freshMano) { console.error("jugarCarta fetch fresco mano:", errFreshMano); return; }
-        const puntosMano = freshMano.puntos_mano || 1;
-        const nuevoPuntos1 = (freshMano.puntos1 || 0) + (ganadorMano === partida.jugador1_id ? puntosMano : 0);
-        const nuevoPuntos2 = (freshMano.puntos2 || 0) + (ganadorMano === partida.jugador2_id ? puntosMano : 0);
-        const puntosObjetivo = partida.puntos || 15;
-        addLog(`¡${ganadorMano === user.id ? 'Ganaste' : 'Perdiste'} la mano! (+${puntosMano} pt${puntosMano > 1 ? 's' : ''})`);
-
-        if (nuevoPuntos1 >= puntosObjetivo || nuevoPuntos2 >= puntosObjetivo) {
-          const ganadorId = nuevoPuntos1 >= puntosObjetivo ? partida.jugador1_id : partida.jugador2_id;
-          updateData = { ...updateData, puntos1: nuevoPuntos1, puntos2: nuevoPuntos2, puntos_mano: 1, accion_pendiente: null, ganador_id: ganadorId, estado: "terminada", finalizado_en: new Date().toISOString(), motivo_fin: "puntaje", debia_jugada_id: null };
-          // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-          appendJugadasLog({ ...partida, ...freshMano }, updateData, { userId: user.id });
-        } else {
-          // New hand: two-step update so both players see the mesa before it clears
-          setResolviendoMano(true);
-          // Step 1: keep mesa visible, update scores; turno=user.id blocks both players
-          const paso1 = {
-            mesa: JSON.stringify(nuevaMesa),
-            [manoField]: JSON.stringify(nuevaMiMano),
-            puntos1: nuevoPuntos1,
-            puntos2: nuevoPuntos2,
-            puntos_mano: 1,
-            envido_jugado: false,
-            truco_jugado: false,
-            truco_nivel: null,
-            truco_derecho_de: null,
-            truco_en_pausa: null,
-            accion_pendiente: null,
-            envido_resultado: null,
-            turno: user.id,
-          };
-          // DEBUG TEMPORAL — PERSISTENCIA jugadas_log (sacar junto con el panel de debug — ver checklist DROP COLUMN)
-          appendJugadasLog({ ...partida, ...freshMano }, paso1, { userId: user.id });
-          await supabase.from("partidas").update(paso1).eq("codigo", codigo);
-          // Step 2: after delay, clear mesa and deal new hand
-          await new Promise(resolve => setTimeout(resolve, 1500));
-          const nuevoMazo = mezclar(MAZO);
-          const manoActual = partida.mano_id || partida.jugador1_id;
-          const siguienteMano = manoActual === partida.jugador1_id ? partida.jugador2_id : partida.jugador1_id;
-          await supabase.from("partidas").update({
-            mesa: JSON.stringify([]),
-            mano_jugador1: JSON.stringify(nuevoMazo.slice(0, 3)),
-            mano_jugador2: JSON.stringify(nuevoMazo.slice(3, 6)),
-            mano_original_j1: JSON.stringify(nuevoMazo.slice(0, 3)),
-            mano_original_j2: JSON.stringify(nuevoMazo.slice(3, 6)),
-            turno: siguienteMano,
-            mano_id: siguienteMano,
-            turno_inicio: new Date().toISOString(),
-          }).eq("codigo", codigo);
-          setResolviendoMano(false);
-          return;
-        }
-      } else {
-        updateData.turno = ganadorRonda !== null ? ganadorRonda : cardA.jugador;
-      }
     }
-
-    await supabase.from("partidas").update(updateData).eq("codigo", codigo);
+    const delta1 = (data.puntos1 || 0) - puntos1Antes;
+    const delta2 = (data.puntos2 || 0) - puntos2Antes;
+    const ptsMano = Math.max(delta1, delta2);
+    if (ptsMano > 0) {
+      const gane = (delta1 > delta2) === soyJugador1;
+      addLog(`¡${gane ? 'Ganaste' : 'Perdiste'} la mano! (+${ptsMano} pt${ptsMano > 1 ? 's' : ''})`);
+    }
   }
 
   async function salirDePartida() {
@@ -1223,7 +1203,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
 
   async function irseAlMazo(origen = "manual") {
     if (irseAlMazoEjecutandoRef.current) return;
-    if (!partida || resolviendoMano || partida.accion_pendiente) return;
+    if (!partida || manoCerrada(partida) || partida.accion_pendiente) return;
     if (partidaRef.current?.estado !== 'jugando') return;
     irseAlMazoEjecutandoRef.current = true;
     setIrseAlMazoBloqueado(true);
@@ -1429,8 +1409,8 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
 
   const miTurno = partida?.turno === user.id;
   const mesaActual = partida?.mesa ? JSON.parse(partida.mesa) : [];
-  const puedoActuar = miTurno && !partida?.accion_pendiente && !resolviendoMano;
-  const estaEsperandoRival = !miTurno && !partida?.accion_pendiente && !resolviendoMano;
+  const puedoActuar = miTurno && !partida?.accion_pendiente && !manoCerradaAhora;
+  const estaEsperandoRival = !miTurno && !partida?.accion_pendiente && !manoCerradaAhora;
 
   if (resultadoPartida && !esVictoriaTorneo) return (
     <div style={{ minHeight:"100vh",background:"#101010",display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"'Lato',sans-serif",padding:24 }}>
@@ -1633,8 +1613,8 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
         cartaSeleccionada={cartaSeleccionada}
         esMiTurno={puedoActuar}
         onClickCarta={(i) => jugarCarta(i)}
-        timerSegundos={miTurno && !partida?.accion_pendiente && !resolviendoMano ? displayTimer : null}
-        rivalTimerSegundos={!miTurno && !partida?.accion_pendiente && !resolviendoMano ? displayTimer : null}
+        timerSegundos={miTurno && !partida?.accion_pendiente && !manoCerradaAhora ? displayTimer : null}
+        rivalTimerSegundos={!miTurno && !partida?.accion_pendiente && !manoCerradaAhora ? displayTimer : null}
         instruccion={
           partida?.accion_pendiente
             ? (partida.accion_pendiente.cantado_por !== user.id
@@ -1708,7 +1688,7 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
               </>
             );
           })()}
-          {!resolviendoMano && (miTurno || partida?.accion_pendiente?.cantado_por === user.id) && (
+          {!manoCerradaAhora && (miTurno || partida?.accion_pendiente?.cantado_por === user.id) && (
             <button disabled={irseAlMazoBloqueado} onClick={() => irseAlMazo()} style={{ ...btnStyle("#7f1d1d","#f87171"), flex:"0 1 30%", minWidth:100, opacity: irseAlMazoBloqueado ? 0.5 : 1, cursor: irseAlMazoBloqueado ? "not-allowed" : "pointer" }}>Ir al mazo</button>
           )}
           {avisoRivalSinConexion && (() => {
