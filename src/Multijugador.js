@@ -179,6 +179,9 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
   const ultimoCantoMostradoRef = useRef(null);
   const resolviendoManoRef = useRef(false);
   const refetchPartidaRef = useRef(null);
+  const ultimaClaveRepartoRef = useRef(null); // { codigo, clave } del último reparto ya registrado (para sonar una sola vez por mano nueva)
+  const repartirSonidoTimerRef = useRef(null);
+  useEffect(() => () => { if (repartirSonidoTimerRef.current) clearTimeout(repartirSonidoTimerRef.current); }, []);
   const aplicarFilaPartidaRef = useRef(null); // aplica una fila de partidas (la devuelta por una RPC) igual que una de Realtime
   const reconectarRef = useRef(null);
   const reconectandoRef = useRef(false);
@@ -409,8 +412,17 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
         const lastCard = newMesa[newMesa.length - 1];
         if (lastCard?.jugador !== user.id) reproducirSonidoCarta();
       }
-      // Detect new hand dealt (mesa cleared after cards were on table)
-      if (newMesa.length === 0 && prevMesa.length > 0) reproducirSonidoRepartir();
+      // Mano nueva: cambia la clave de reparto (manos originales + mano). Se registra ANTES de sonar, así el eco de Realtime
+      // y el retorno del RPC no repiten el sonido; la primera fila de una partida solo se registra (no suena al entrar ni al recargar).
+      const claveReparto = `${p.mano_original_j1}|${p.mano_original_j2}|${p.mano_id ?? ""}`;
+      const regReparto = ultimaClaveRepartoRef.current;
+      if (!regReparto || regReparto.codigo !== p.codigo) {
+        ultimaClaveRepartoRef.current = { codigo: p.codigo, clave: claveReparto };
+      } else if (regReparto.clave !== claveReparto) {
+        regReparto.clave = claveReparto;
+        if (repartirSonidoTimerRef.current) clearTimeout(repartirSonidoTimerRef.current);
+        repartirSonidoTimerRef.current = setTimeout(reproducirSonidoRepartir, 400);
+      }
       if (p.mano_jugador1) {
         const mano1 = JSON.parse(p.mano_jugador1);
         const mano2 = JSON.parse(p.mano_jugador2);
@@ -918,7 +930,6 @@ export default function Multijugador({ user, perfil, onVolver, onIrAPartidaTorne
           // Step 2: after delay, clear mesa and deal new hand
           await new Promise(resolve => setTimeout(resolve, 1500));
           const nuevoMazo = mezclar(MAZO);
-          reproducirSonidoRepartir();
           const manoActual = partida.mano_id || partida.jugador1_id;
           const siguienteMano = manoActual === partida.jugador1_id ? partida.jugador2_id : partida.jugador1_id;
           await supabase.from("partidas").update({
